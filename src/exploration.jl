@@ -1619,6 +1619,67 @@ function moving_average(values::AbstractVector{<:Real}, half_width::Integer)
     end
 end
 
+#= Nearest intervals =#
+
+"""
+    flanking_intervals(positions, starts, stops)
+
+Given positions and closed intervals `[starts[k], stops[k]]` on the same
+sequence, sorted by `starts` (they may overlap or nest), find each position's
+nearest interval on either side. Returns a NamedTuple of vectors parallel to
+`positions`:
+
+- `left_index`, `left_distance`: the interval ending closest before the position
+  and `position - stop`;
+- `right_index`, `right_distance`: the interval starting closest after it and
+  `start - position`.
+
+A side with no interval has index `0` and distance `typemax(Int)`. A position
+inside an interval has distance `0` on both sides, and both indices name the
+covering interval reaching furthest right. So `min(left_distance,
+right_distance)` is the distance to the nearest interval edge, `0` inside one.
+"""
+function flanking_intervals(
+    positions::AbstractVector{<:Integer},
+    starts::AbstractVector{<:Integer},
+    stops::AbstractVector{<:Integer},
+)
+    length(starts) == length(stops) ||
+        throw(DimensionMismatch("starts ($(length(starts))) and stops ($(length(stops))) must have equal length"))
+    issorted(starts) || throw(ArgumentError("`starts` must be sorted"))
+    all(k -> starts[k] <= stops[k], eachindex(starts)) ||
+        throw(ArgumentError("each interval must satisfy `start <= stop`"))
+
+    # Of the intervals starting at or before each one, which reaches furthest
+    # right: with overlaps, the last to start need not be the last to end.
+    furthest = similar(Vector{Int}, length(starts))
+    for k in eachindex(starts)
+        furthest[k] = (k == 1 || stops[k] >= stops[furthest[k-1]]) ? k : furthest[k-1]
+    end
+
+    n = length(positions)
+    left_index, right_index = zeros(Int, n), zeros(Int, n)
+    left_distance, right_distance = fill(typemax(Int), n), fill(typemax(Int), n)
+    for (slot, position) in enumerate(positions)
+        before = searchsortedlast(starts, position) # The last interval starting at or before it.
+        if before >= 1 && stops[furthest[before]] >= position
+            covering = furthest[before]
+            left_index[slot] = right_index[slot] = covering
+            left_distance[slot] = right_distance[slot] = 0
+            continue
+        end
+        if before >= 1
+            left_index[slot] = furthest[before]
+            left_distance[slot] = Int(position) - Int(stops[furthest[before]])
+        end
+        if before < length(starts)
+            right_index[slot] = before + 1
+            right_distance[slot] = Int(starts[before+1]) - Int(position)
+        end
+    end
+    return (; left_index, left_distance, right_index, right_distance)
+end
+
 #= Panel statistics =#
 
 """
@@ -1726,6 +1787,7 @@ export coverage,
     quantiles,
     calculate_frequency,
     feature_frequency,
+    flanking_intervals,
     FeatureFrequency,
     FeatureLevels,
     FeatureRuns,

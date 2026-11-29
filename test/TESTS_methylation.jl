@@ -1231,6 +1231,38 @@ end
         )
     end
 
+    @testset "over_all_reads" begin
+        calls(positions, counts) = aggregated_calls(UInt32.(positions), [pack_payload(m, u) for (m, u) in counts])
+        counts_of(scaffold) = [(Int(get_meth(c)), Int(get_depth(c))) for c in scaffold]
+        # 5hmC files leaving out the 5mC reads, and 5mC files leaving out the 5hmC:
+        # 10 has 2 5mC, 1 5hmC, 3 unmodified; 20 no 5mC, yet absent from the 5mC
+        # file despite 3 unmodified reads (inconsistent when the 5mC file is the
+        # target); 30 all 5mC (absent from the 5hmC file); 40 all 5hmC (absent from
+        # the 5mC file).
+        hmc = MethylationData(Dict("a" => calls([10, 20, 40], [(1, 3), (2, 3), (4, 0)])))
+        mc = MethylationData(Dict(
+            "a" => calls([10, 30], [(2, 3), (6, 0)]),
+            "only_mc" => calls([5], [(3, 0)]),
+        ))
+        rebased, n_inconsistent = over_all_reads(hmc, mc)
+        @test n_inconsistent == 0
+        @test collect(rebased["a"].pos) == UInt32[10, 20, 30, 40]
+        @test counts_of(rebased["a"]) == [(1, 6), (2, 5), (0, 6), (4, 4)]
+        @test counts_of(rebased["only_mc"]) == [(0, 3)]
+
+        rebased_mc, n_mc = over_all_reads(mc, hmc)
+        @test n_mc == 1 # site 20
+        @test counts_of(rebased_mc["a"]) == [(2, 6), (0, 5), (6, 6), (0, 4)]
+        # The two rebased files share every site and total depth, as `:total` files would.
+        @test collect(rebased["a"].pos) == collect(rebased_mc["a"].pos)
+        @test [get_depth(c) for c in rebased["a"]] == [get_depth(c) for c in rebased_mc["a"]] == [6, 5, 6, 4]
+        @test Int.(get_meth.(rebased["a"])) .+ Int.(get_meth.(rebased_mc["a"])) == [3, 2, 6, 4]
+
+        # Unmodified counts that disagree are counted.
+        _, n_bad = over_all_reads(MethylationData(Dict("a" => calls([10], [(1, 2)]))), mc)
+        @test n_bad == 1
+    end
+
     @testset "read_methylation - materialize" begin
         dir =
             write_methylation(mktempdir(), load_bismark_cov(MICRO_COV); compress = nothing)

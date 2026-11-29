@@ -1161,4 +1161,23 @@ const EX_GFF_SINGLE = joinpath(EX_DATA_DIR, "NC_003280.10.gff.gz")
             @test isempty(clipped_features(species.genome, :gene, 0))
         end
     end
+
+    @testset "flanking_intervals" begin
+        # [10, 20], [15, 40] overlapping (the second reaches further), [30, 35]
+        # nested in it, then [60, 70].
+        starts, stops = [10, 15, 30, 60], [20, 40, 35, 70]
+        result = flanking_intervals([5, 12, 38, 45, 50, 59, 70, 80], starts, stops)
+        never = typemax(Int)
+        @test result.left_index == [0, 1, 2, 2, 2, 2, 4, 4]
+        @test result.left_distance == [never, 0, 0, 5, 10, 19, 0, 10]
+        @test result.right_index == [1, 1, 2, 4, 4, 4, 4, 0]
+        @test result.right_distance == [5, 0, 0, 15, 10, 1, 0, never]
+
+        empty_result = flanking_intervals([1, 2], Int[], Int[])
+        @test empty_result.left_index == [0, 0] && empty_result.right_index == [0, 0]
+        @test all(==(never), empty_result.left_distance)
+        @test_throws ArgumentError flanking_intervals([1], [5, 1], [6, 2])
+        @test_throws ArgumentError flanking_intervals([1], [5], [4])
+        @test_throws DimensionMismatch flanking_intervals([1], [1, 5], [2])
+    end
 end

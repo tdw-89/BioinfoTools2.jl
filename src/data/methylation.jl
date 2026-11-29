@@ -1489,6 +1489,96 @@ function merge_scaffold(
     return aggregated_calls(positions, payloads)
 end
 
+#= Rebasing exclusive-denominator files =#
+
+"""
+Given one scaffold's calls for a modification whose depth leaves out another
+modification's reads, and that other modification's calls (same convention), put
+the target over every read. Returns the rebased, `sort_key`-ordered calls and how
+many sites disagree with the convention.
+"""
+function _rebase_scaffold(
+    target::StructArray{AggregatedCall},
+    other::StructArray{AggregatedCall},
+)
+    n_target, n_other = length(target), length(other)
+    positions = sizehint!(UInt32[], max(n_target, n_other))
+    payloads = sizehint!(UInt32[], max(n_target, n_other))
+    n_inconsistent = 0
+
+    target_index, other_index = 1, 1
+    while target_index <= n_target || other_index <= n_other
+        target_key = target_index <= n_target ?
+            sort_key(target.pos[target_index], target.payload[target_index]) : typemax(UInt64)
+        other_key = other_index <= n_other ?
+            sort_key(other.pos[other_index], other.payload[other_index]) : typemax(UInt64)
+
+        if target_key < other_key
+            # No reads of the other modification: the depth already is every read.
+            push!(positions, target.pos[target_index])
+            push!(payloads, target.payload[target_index])
+            target_index += 1
+        elseif other_key < target_key
+            # The target file has no reads here, so none were the target modification
+            # or unmodified: every read carried the other modification.
+            payload = other.payload[other_index]
+            get_unmeth(payload) == 0 || (n_inconsistent += 1)
+            push!(positions, other.pos[other_index])
+            push!(payloads, pack_payload(0, Int(get_depth(payload)), get_context(payload), get_strand_code(payload)))
+            other_index += 1
+        else
+            payload, other_payload = target.payload[target_index], other.payload[other_index]
+            get_unmeth(other_payload) == get_unmeth(payload) || (n_inconsistent += 1)
+            push!(positions, target.pos[target_index])
+            push!(payloads, pack_payload(
+                Int(get_meth(payload)),
+                Int(get_unmeth(payload)) + Int(get_meth(other_payload)),
+                get_context(payload),
+                get_strand_code(payload),
+            ))
+            target_index += 1
+            other_index += 1
+        end
+    end
+    return aggregated_calls(positions, payloads), n_inconsistent
+end
+
+"""
+    over_all_reads(target, other) -> (data, n_inconsistent)
+
+Given calls for a modification from a coverage file whose depth leaves out a second
+modification's reads — 5hmC / (5hmC + unmodified), say — and the calls for that
+second modification from its own file of the same kind (5mC / (5mC + unmodified)),
+express the target over every read: `meth / (meth + other_meth + unmodified)`.
+The result matches a coverage file whose depth counts all reads at each cytosine,
+so levels and depth filters compare directly across both file conventions.
+
+Sites only in `target` had no reads of the other modification and are kept as
+they are. Sites only in `other` — where every read carried the other modification,
+so the target file omits them — are added at 0 % over the other file's depth.
+Returns the rebased [`MethylationData`](@ref) and the number of sites where the two
+files' unmodified counts disagree (the target's is used).
+
+**NOTE:** goes through the reconstructed counts (see [`get_meth`](@ref)), which
+are exact up to depth 255.
+"""
+function over_all_reads(target::MethylationData, other::MethylationData)
+    names = union(keys(target.scaffolds), keys(other.scaffolds))
+    results = Vector{Tuple{StructArray{AggregatedCall},Int}}(undef, length(names))
+    @sync for (index, name) in enumerate(names)
+        Threads.@spawn begin
+            target_calls = get(target.scaffolds, name, nothing)
+            other_calls = get(other.scaffolds, name, nothing)
+            results[index] = _rebase_scaffold(
+                isnothing(target_calls) ? alloc_calls(0) : target_calls,
+                isnothing(other_calls) ? alloc_calls(0) : other_calls,
+            )
+        end
+    end
+    data = MethylationData(Dict(zip(names, first.(results))))
+    return data, sum(last, results; init = 0)
+end
+
 #= Arrow I/O =#
 
 """
@@ -1678,6 +1768,7 @@ export AggregatedCall,
     meth_fraction,
     meth_percent,
     n_sites,
+    over_all_reads,
     pack_payload,
     pack_percent_payload,
     read_methylation,
