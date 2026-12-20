@@ -819,6 +819,98 @@ function node_ages(tree::DivergenceTree; rate::Symbol = :dS)
     throw(ArgumentError("`rate` must be :dS or :dN (got :$rate)"))
 end
 
+"""
+    rank_duplications(clade, trees, species, pairs)
+
+Rank an annotated `Paralogs.pair_table` by OrthoFinder duplication, youngest
+first. Returns `(genes, pairs)` with shared dense `rank`, `orthogroup`,
+`gene_node`, `event_dS` and species placement. A gene takes its most recent
+event with a retained partner. Pairwise dS/dN are unchanged in `pairs`.
+
+Within a species branch, use full-tree `node_ages` at exact OrthoFinder nodes.
+Equal ages share a rank unless ancestry requires additional levels. Neither
+CODEML resolutions of polytomies nor the display order of IDs break ties.
+"""
+function rank_duplications(
+    clade::Clade,
+    trees::CodemlTrees,
+    species::AbstractString,
+    pairs::DataFrame,
+)
+    forest = clade.gene_trees
+    nodes = Int32[]
+    depths = Dict{Int32,Int}()
+    for row in eachrow(pairs)
+        lca = common_ancestor(clade, species => row.query, species => row.subject)
+        if isnothing(lca) || lca.event != :duplication ||
+           lca.species_node != row.lca || lca.depth != row.lca_depth
+            throw(ArgumentError("inconsistent duplication for $species: $(row.query), $(row.subject)"))
+        end
+        push!(nodes, lca.node)
+        depths[lca.node] = lca.depth
+    end
+
+    # Forest indices are unique across orthogroups. Read each needed tree once.
+    events = sort!(collect(keys(depths)))
+    ages = Dict{Int32,Float64}()
+    groups = Dict{Int32,String}()
+    labels = Dict{Int32,String}()
+    for index in unique(_tree_of(forest, node) for node in events)
+        group = forest.orthogroups[index]
+        tree = divergence_tree(clade, trees, group)
+        original = gene_tree(clade, group)
+        for (i, age) in enumerate(node_ages(tree))
+            node = tree.forest_node[i]
+            tree.exact[i] && haskey(depths, node) || continue
+            isfinite(age) || throw(ArgumentError("non-finite duplication age in $group"))
+            # Suppress roundoff from summing Float32 branch lengths, including at zero.
+            ages[node] = round(age; digits = 7)
+            groups[node] = group
+            labels[node] = node_label(original, node)
+        end
+    end
+
+    for node in events
+        if !haskey(ages, node)
+            group = forest.orthogroups[_tree_of(forest, node)]
+            throw(ArgumentError("no exact CODEML match for $group forest node $node"))
+        end
+    end
+
+    # Reverse preorder visits descendants first. Only lift an ancestor when
+    # it would otherwise tie a retained descendant on the same species branch.
+    levels = Dict(node => 0 for node in events)
+    for node in reverse(events)
+        up = forest.parent[node]
+        while up != 0 && !haskey(depths, up)
+            up = forest.parent[up]
+        end
+        if up != 0 && depths[up] == depths[node] && ages[up] == ages[node]
+            levels[up] = max(levels[up], levels[node] + 1)
+        end
+    end
+    key(node) = (-depths[node], ages[node], levels[node])
+    ranks = Dict(k => i for (i, k) in enumerate(sort!(unique(key.(events)))))
+    ranked = copy(pairs)
+    ranked.orthogroup = [groups[node] for node in nodes]
+    ranked.gene_node = [labels[node] for node in nodes]
+    ranked.event_dS = [ages[node] for node in nodes]
+    ranked.rank = [ranks[key(node)] for node in nodes]
+    sort!(ranked, [:rank, :orthogroup, :gene_node, :query, :subject])
+
+    first_pair = Dict{String,Int}()
+    for (i, row) in enumerate(eachrow(ranked))
+        get!(first_pair, row.query, i)
+        get!(first_pair, row.subject, i)
+    end
+    ids = sort!(collect(keys(first_pair)))
+    columns = [:lca, :lca_depth, :orthogroup, :gene_node, :event_dS, :rank]
+    genes = ranked[[first_pair[id] for id in ids], columns]
+    insertcols!(genes, 1, :ID => ids)
+    sort!(genes, [:rank, :ID])
+    return (; genes, pairs = ranked)
+end
+
 """Given a divergence tree, the name of its orthogroup."""
 orthogroup(tree::DivergenceTree) = tree.clade.gene_trees.orthogroups[tree.orthogroup]
 

@@ -556,6 +556,42 @@ pair_set(table) = Set(zip(table.orthogroup, table.protein_a, table.protein_b))
     end
 
     # -------------------------------------------------------------------------
+    @testset "rank_duplications" begin
+        # CODEML splits the three-way n2. Its zero-length parent n1 must
+        # rank older, but the extra split must not separate the three copies.
+        dir, _ = clade_fixture(;
+            gene_trees = [
+                "OG1: (out_O:1,((ape_A:0,ape_B:0,ape_C:0)n2:0,ape_D:0)n1:1)n0;",
+                "OG2: (out_P:1,(ape_E:0,ape_F:0)n1:1)n0;",
+                "OG3: (out_Q:1,(ape_G:0.1,ape_H:0.3)n1:1)n0;",
+                "OG4: (out_R:1,((ape_I:0,big_K:0)n2:0,ape_J:0)n1:1)n0;",
+            ],
+        )
+        family = Clade(Species[], dir; orthogroups = nothing)
+        write(joinpath(dir, "OG1_dS.nwk"), "(((A:0,B:0):0,C:0):0,D:0,O:2);")
+        write(joinpath(dir, "OG2_dS.nwk"), "(E:0,F:0,P:2);")
+        write(joinpath(dir, "OG3_dS.nwk"), "(G:0.1,H:0.3,Q:2);")
+        write(joinpath(dir, "OG4_dS.nwk"), "((I:0,K:0):0,J:0,R:2);")
+        trees = CodemlTrees(dir)
+        input = DataFrame(
+            query = ["B", "A", "A", "B", "E", "G", "I"],
+            subject = ["D", "C", "B", "C", "F", "H", "J"],
+            lca = [fill("ape", 6); "N1"],
+            lca_depth = [fill(3, 6); 2],
+            dS = [0, 0, 0, 0, 0, 0.4, 0],
+        )
+        result = rank_duplications(family, trees, "ape", input)
+        @test result == rank_duplications(family, trees, "ape", reverse(input))
+        @test result.pairs.rank == [1, 1, 1, 1, 2, 3, 4]
+        @test result.pairs.gene_node[1:3] == fill("n2", 3)
+        @test result.pairs.event_dS[6] ≈ 0.2 && result.pairs.dS[6] == 0.4
+        @test result.genes.ID[1:5] == ["A", "B", "C", "E", "F"]
+        @test result.genes.rank == [1, 1, 1, 1, 1, 2, 3, 3, 4, 4]
+        @test result.genes.ID[6] == "D"
+        input.lca[1] = "N1"
+        @test_throws ArgumentError rank_duplications(family, trees, "ape", input)
+    end
+
     @testset "nearest_orthologs" begin
         codeml = mktempdir()
         write(joinpath(codeml, "OG0000001_dS.nwk"), divergence_dS)

@@ -114,6 +114,29 @@ of every node above it. In primate OG0000363, one macaque gene's dS 4.1 branch
 dates the root at ~2.1, while the rest of the tree is under 0.2. The clamp then
 passes such an age further up. `dN` ages are `NaN` without a dN tree.
 
+### Ranking retained duplications
+
+`rank_duplications(clade, trees, species, pair_table(group))` takes a species'
+already filtered, duplication-annotated pairs. It checks each gene-tree LCA
+against the supplied OrthoFinder species branch. Missing trees, inconsistent
+placements and missing exact event nodes are errors. An extra codeml split
+inside an OrthoFinder polytomy never creates another event.
+
+The returned `pairs` and `genes` share a dense `rank` (1 = youngest), local to
+the species. `orthogroup` and `gene_node` identify the event. Species depth
+comes first, then increasing `event_dS` from the full tree (rounded to seven
+decimal places to suppress floating-point noise). Within a tied block, assign
+level zero to events without a tied retained descendant, then each ancestor
+one level above its highest tied descendant. Equal levels share a rank.
+The original pairwise `dS` and `dN` stay in `pairs` and never break ties.
+
+Each gene takes the first retained duplication on its path towards the root.
+This does not identify which copy occupied the ancestral locus. Some events
+have no genes assigned when all their descendants duplicated again. Use
+`duplication_marks(result.pairs, lineage)` for both axes: `rank` is **not**
+a row index. The older `Paralogs.rank_by_age` remains available for analyses
+that explicitly need the minimum pairwise dS on the youngest branch.
+
 ## Nearest orthologs
 
 `nearest_orthologs(clade, species; codeml = trees)` gives each gene of the other
