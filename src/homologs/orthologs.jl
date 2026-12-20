@@ -7,6 +7,7 @@ See [`Paralogs`](@ref) for the within-genome counterpart.
 """
 module Orthologs
 
+using CSV
 using DataFrames
 
 # Nested one level deeper than the other modules, so `Reference` is three dots up.
@@ -1083,6 +1084,7 @@ function _write_newick!(io::IO, tree::GeneTree, node::Int32, n_internal::Base.Re
 end
 
 include("divergence_trees.jl")
+include("pair_projection.jl")
 
 #= Base.show overloads =#
 
@@ -1127,6 +1129,7 @@ export Clade,
     children,
     common_ancestor,
     divergence_tree,
+    duplication_nodes,
     gene_tree,
     is_leaf,
     leaf_gene,
@@ -1144,6 +1147,7 @@ export Clade,
     orthogroups,
     orthologs,
     patristic,
+    project_pairs,
     prune,
     rank_duplications,
     root,

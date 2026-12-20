@@ -145,6 +145,40 @@ both counts.
 | `orthogroup`, per gene | ~0.4 µs |
 | `ortholog_pairs`, all 21 species pairs | ~0.9 s |
 
+## Projecting gene pairs
+
+`project_pairs(clade, source, target, pairs; columns)` maps a table of `source`
+gene pairs (say, ohnologs) onto `target`, each side to its own orthologs:
+
+```julia
+pairs = DataFrame(gene_1 = ["gene-A"], gene_2 = ["gene-B"])
+project_pairs(clade, "human", "chimp", pairs; columns = (:gene_1, :gene_2))
+```
+
+It keeps `pairs`' columns and adds, per side (`_1`, `_2`): `orthogroup`,
+`source_protein`, `target_gene`, `target_protein`, `one_to_one`, `n_orthologs`
+and `status`. A pair with several orthologs on a side takes **one row per
+combination**, so rows are not independent pairs.
+
+| `status_1`, `status_2` | That side's source gene |
+|---|---|
+| `mapped` | has at least one ortholog |
+| `no_source_gene` | is `missing` in `pairs` |
+| `source_not_in_orthogroups` | is in no orthogroup |
+| `no_target_ortholog` | has an orthogroup, but no ortholog in `target` |
+
+| `pair_status` | The two target genes |
+|---|---|
+| `strict_1to1_pair` | differ, and both are one-to-one orthologs |
+| `distinct_non_1to1` | differ, but a side is not one-to-one |
+| `same_target_locus` | are the same gene |
+| `one_side_mapped`, `neither_mapped` | are not both there |
+
+`duplications = duplication_nodes("Duplications.tsv")` also checks that no
+ortholog pair meets at a node OrthoFinder lists as a duplication. The ortholog
+rule already guarantees this within one run, so a failure means the files come
+from different runs. Both species need a genome, since pairs are keyed by gene ID.
+
 ## codeml branch lengths
 
 `divergence_tree` roots a divergence-pipeline codeml tree (per-branch dS and dN)

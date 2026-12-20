@@ -639,6 +639,75 @@ pair_set(table) = Set(zip(table.orthogroup, table.protein_a, table.protein_b))
     end
 
     # -------------------------------------------------------------------------
+    @testset "project_pairs" begin
+        # A4 has two `big` orthologs; A6's two-gene orthogroup calls none; gene-X is in no
+        # orthogroup. `pair` survives as a column of the caller's own.
+        pairs = DataFrame(
+            pair = 1:5,
+            left = ["gene-A1", "gene-A1", "gene-A1", "gene-A6", "gene-X"],
+            right = ["gene-A2", "gene-A4", "gene-A6", missing, "gene-A1"],
+        )
+        projected = project_pairs(clade, "ape", "big", pairs; columns = (:left, :right))
+        @test projected.pair == [1, 2, 2, 3, 4, 5]
+        @test projected.pair_status == [
+            "strict_1to1_pair",
+            "distinct_non_1to1",
+            "distinct_non_1to1",
+            "one_side_mapped",
+            "neither_mapped",
+            "one_side_mapped",
+        ]
+        @test projected.status_1 ==
+              [fill("mapped", 4); "no_target_ortholog"; "source_not_in_orthogroups"]
+        @test projected.status_2 ==
+              [fill("mapped", 3); "no_target_ortholog"; "no_source_gene"; "mapped"]
+        @test projected.n_orthologs_2 == [1, 2, 2, 0, 0, 1]
+        @test projected.target_gene_2[1:3] == ["B2", "B4", "B5"] &&
+              all(ismissing, projected.target_gene_2[4:5])
+        @test isequal(
+            projected.source_protein_1,
+            ["A1.1", "A1.1", "A1.1", "A1.1", "A6.1", missing],
+        )
+        @test projected.orthogroup_2[4] == "OG0000004" &&
+              ismissing(projected.orthogroup_2[5])
+
+        # B4 and B5 share their only ape ortholog.
+        merged = DataFrame(left = ["B4"], right = ["B5"])
+        @test project_pairs(clade, "big", "ape", merged; columns = (:left, :right)).pair_status ==
+              ["same_target_locus"]
+
+        # OG0000001's n1 is the duplication; its n2 separates the orthologs A2 and B2.
+        path = joinpath(directory, "Duplications.tsv")
+        read_nodes(node) = duplication_nodes(
+            (
+                write(
+                    path,
+                    "Orthogroup\tSpecies Tree Node\tGene Tree Node\nOG0000001\tN1\t$node\n",
+                );
+                path
+            ),
+        )
+        @test read_nodes("n1") == Set([("OG0000001", "n1")])
+        project(; options...) =
+            project_pairs(clade, "ape", "big", pairs; columns = (:left, :right), options...)
+        @test isequal(project(; duplications = read_nodes("n1")), projected)
+        @test_throws ArgumentError project(; duplications = read_nodes("n2"))
+        write(path, "Orthogroup\tSupport\nOG0000001\t1\n")
+        @test_throws ArgumentError duplication_nodes(path)
+
+        # A species without a genome has no gene IDs, and an added column can't be overwritten.
+        @test_throws ArgumentError project_pairs(
+            clade,
+            "ape",
+            "out",
+            pairs;
+            columns = (:left, :right),
+        )
+        pairs.status_1 .= "mine"
+        @test_throws ArgumentError project()
+    end
+
+    # -------------------------------------------------------------------------
     @testset "node_ages" begin
         tree = divergence_tree(clade, "OG0000001"; dS = divergence_dS, dN = divergence_dN)
         # Mean path down to the genes below: n2 (0.3, 0.1), n3 (0.2, 0.4), n1 from
