@@ -877,10 +877,9 @@ off its orthogroup's divergence tree, built once per orthogroup. Returns a
 """
 function _pair_dS(clade::Clade, codeml, left, right, trees)
     dS = fill(NaN, length(left))
-    built = Dict{Int32,Any}()
+    built = _divergences(clade, codeml, unique(trees))
     for index in eachindex(left)
-        divergence =
-            get!(() -> _divergence_of(clade, codeml, trees[index]), built, trees[index])
+        divergence = built[trees[index]]
         isnothing(divergence) && continue
         tree, by_forest = divergence
         first_leaf, second_leaf =

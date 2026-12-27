@@ -1391,33 +1391,38 @@ reconstructed counts across them. Returns the site-sorted calls, each packed onc
 """
 function _sum_calls(call_arrays::Vector{<:StructArray{AggregatedCall}})
     length(call_arrays) == 1 && return only(call_arrays)
-    positions = reduce(vcat, [collect(calls.pos) for calls in call_arrays])
-    payloads = reduce(vcat, [collect(calls.payload) for calls in call_arrays])
-    site_keys = sort_key.(positions, payloads)
-    order = sortperm(site_keys)
+    return _sum_sorted_columns([(calls.pos, calls.payload) for calls in call_arrays])
+end
 
-    site_positions, site_payloads = UInt32[], UInt32[]
-    index = 1
-    while index <= length(order)
-        site = site_keys[order[index]]
-        meth_total, unmeth_total = 0, 0
-        while index <= length(order) && site_keys[order[index]] == site
-            payload = payloads[order[index]]
-            meth_total += Int(get_meth(payload))
-            unmeth_total += Int(get_unmeth(payload))
-            index += 1
+"""
+Given several `(positions, payloads)` pairs, each sorted by [`sort_key`](@ref),
+walk them together and sum the counts of every site. Returns the calls in order.
+"""
+function _sum_sorted_columns(columns::Vector{<:Tuple})
+    cursors = ones(Int, length(columns))
+    # A column that has run dry sorts last; no site reaches `typemax`.
+    head_key(source) =
+        cursors[source] > length(columns[source][1]) ? typemax(UInt64) :
+        sort_key(columns[source][1][cursors[source]], columns[source][2][cursors[source]])
+    heads = UInt64[head_key(source) for source in eachindex(columns)]
+    n_expected = maximum(column -> length(column[1]), columns)
+    site_positions = sizehint!(UInt32[], n_expected)
+    site_payloads = sizehint!(UInt32[], n_expected)
+
+    while (site = minimum(heads)) != typemax(UInt64)
+        meth_total, unmeth_total, payload = 0, 0, UInt32(0)
+        for source in eachindex(columns)
+            while heads[source] == site
+                payload = columns[source][2][cursors[source]]
+                meth_total += Int(get_meth(payload))
+                unmeth_total += Int(get_unmeth(payload))
+                cursors[source] += 1
+                heads[source] = head_key(source)
+            end
         end
         push!(site_positions, UInt32(site >>> 32))
-        last_payload = payloads[order[index-1]]
-        push!(
-            site_payloads,
-            pack_payload(
-                meth_total,
-                unmeth_total,
-                get_context(last_payload),
-                get_strand_code(last_payload),
-            ),
-        )
+        context, strand = get_context(payload), get_strand_code(payload)
+        push!(site_payloads, pack_payload(meth_total, unmeth_total, context, strand))
     end
     return aggregated_calls(site_positions, site_payloads)
 end

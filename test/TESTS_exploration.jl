@@ -476,11 +476,10 @@ const EX_GFF_SINGLE = joinpath(EX_DATA_DIR, "NC_003280.10.gff.gz")
         end
 
         @testset "sparse and dense inputs agree exactly" begin
-            # The sparse path visits only stored entries and materialises the body
-            # solely when a count lands in it, so it must still be bit-identical to
-            # walking the region densely — the flank/body/flank boundaries and a
-            # body both shorter and longer than `body_bins` are where it could
-            # drift.
+            # The sparse path visits only stored entries, so it must still be
+            # bit-identical to walking the region densely — the flank/body/flank
+            # boundaries and a body both shorter and longer than `body_bins` are
+            # where it could drift.
             cases = [
                 (sparsevec([1, 8], UInt32[4, 8], 8), 2, 2, 3),      # flanks only
                 (sparsevec([4], UInt32[9], 8), 3, 2, 3),            # body only
@@ -492,6 +491,22 @@ const EX_GFF_SINGLE = joinpath(EX_DATA_DIR, "NC_003280.10.gff.gz")
             agree = map(cases) do (counts, n, flank, body_bins)
                 gene_profile(counts, n; flank, body_bins) ==
                 gene_profile(Vector(counts), n; flank, body_bins)
+            end
+            @test all(agree)
+        end
+
+        @testset "the body is exactly the interpolation of the whole body" begin
+            # `gene_profile` interpolates over a lazy view of the counts; it must
+            # match filling the body with frequencies first, to the last bit.
+            interpolate_whole = BioinfoTools2.Exploration.linear_interpolation
+            points = range(0, 1; length = 100)
+            agree = map([2, 3, 7, 99, 100, 101, 1234, 31337]) do body_length
+                covered = 1:3:body_length
+                overlaps = UInt32.(mod1.(covered, 7))
+                counts = SparseVector(body_length + 4, collect(covered .+ 2), overlaps)
+                body = Vector(counts)[3:(end-2)] ./ 3
+                whole = interpolate_whole(range(0, 1; length = body_length), body)
+                gene_profile(counts, 3; flank = 2)[3:102] == whole.(points)
             end
             @test all(agree)
         end

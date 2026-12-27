@@ -121,27 +121,32 @@ function coverage(
 
     for (scaffold_name, tree) in get_feature(genome, feature)
         haskey(data, scaffold_name) || continue
-        calls = data[scaffold_name]
-
-        mean_levels = Float64[]
-        sizehint!(mean_levels, length(tree))
-        for interval in tree
-            total_fraction = 0.0
-            for call in find_calls_in_range(calls, interval.first, interval.last)
-                fraction = meth_fraction(call)
-                # `meth_fraction` is NaN for a site with no coverage at all.
-                isnan(fraction) || (total_fraction += fraction)
-            end
-            push!(
-                mean_levels,
-                total_fraction / (Int(interval.last) - Int(interval.first) + 1),
-            )
-        end
-
+        mean_levels = _mean_levels(data[scaffold_name], tree)
         filter_zeros && filter!(!iszero, mean_levels)
         scaffolds[scaffold_name] = mean_levels
     end
     return scaffolds
+end
+
+"""
+Given one scaffold's calls and a tree of its features, score each feature by its
+summed methylation fraction over its length. Returns the scores in tree order.
+
+**NOTE:** `MethylationData` types its columns abstractly, so this loop has to be
+its own function; inlined into the caller it dispatches on every call.
+"""
+function _mean_levels(calls, tree)
+    mean_levels = sizehint!(Float64[], length(tree))
+    for interval in tree
+        total_fraction = 0.0
+        for call in find_calls_in_range(calls, interval.first, interval.last)
+            fraction = meth_fraction(call)
+            # `meth_fraction` is NaN for a site with no coverage at all.
+            isnan(fraction) || (total_fraction += fraction)
+        end
+        push!(mean_levels, total_fraction / (Int(interval.last) - Int(interval.first) + 1))
+    end
+    return mean_levels
 end
 
 #= Density estimates =#
@@ -419,17 +424,10 @@ function _coverage_events(measurements::Vector{BedData}, name::String, merge::Bo
 end
 
 """
-Given a scaffold's difference array, sweep its breakpoints in order. Returns a
-`SparseVector{T}` holding, for every covered base, how many measurements cover
-it.
+Given a scaffold's sorted difference array, call `visit(first_base, last_base,
+depth)` on each stretch of equal, nonzero depth, in order.
 """
-function _sweep_events(
-    events::Vector{Tuple{Int,Int}},
-    scaffold_length::Int,
-    ::Type{T},
-) where {T}
-    indices = Int[]
-    counts = T[]
+function _each_covered_run(visit::V, events::Vector{Tuple{Int,Int}}) where {V}
     depth = 0
     event = 1
     n_events = length(events)
@@ -441,14 +439,35 @@ function _sweep_events(
             event += 1
         end
         # The final breakpoint always closes the last segment (depth 0).
-        if depth > 0 && event <= n_events
-            for base = position:(events[event][1]-1)
-                push!(indices, base)
-                push!(counts, T(depth))
-            end
-        end
+        depth > 0 && event <= n_events && visit(position, events[event][1] - 1, depth)
     end
-    return sparsevec(indices, counts, scaffold_length)
+    return nothing
+end
+
+"""
+Given a scaffold's difference array, sweep its breakpoints in order. Returns a
+`SparseVector{T}` holding, for every covered base, how many measurements cover
+it.
+"""
+function _sweep_events(
+    events::Vector{Tuple{Int,Int}},
+    scaffold_length::Int,
+    ::Type{T},
+) where {T}
+    n_covered = Ref(0)
+    _each_covered_run(events) do first_base, last_base, _
+        n_covered[] += last_base - first_base + 1
+    end
+    indices, counts = Vector{Int}(undef, n_covered[]), Vector{T}(undef, n_covered[])
+    filled = Ref(0)
+    _each_covered_run(events) do first_base, last_base, depth
+        entries = (filled[]+1):(filled[]+last_base-first_base+1)
+        indices[entries] .= first_base:last_base
+        counts[entries] .= T(depth)
+        filled[] = last(entries)
+    end
+    # Already ascending and unique, which `sparsevec` would sort and copy to ensure.
+    return SparseVector(scaffold_length, indices, counts)
 end
 
 """
@@ -510,6 +529,34 @@ function _by_scaffold(scaffold_features::F, genome::Genome, feature, ::Type{V}) 
 end
 
 """
+Given a scaffold's covered bases (ascending) and their counts, cut out one padded
+region. Returns it as a `SparseVector` indexed from the feature's 5' end.
+"""
+function _region_counts(
+    base_indices::AbstractVector,
+    base_counts::AbstractVector,
+    region_start::Int,
+    region_end::Int,
+    negative::Bool,
+)
+    inside =
+        searchsortedfirst(base_indices, region_start):searchsortedlast(
+            base_indices,
+            region_end,
+        )
+    # Read 3' to 5' on the negative strand, so the region indices still ascend.
+    entries = negative ? reverse(inside) : inside
+    return SparseVector(
+        region_end - region_start + 1,
+        Int[
+            _region_index(base_indices[e], region_start, region_end, negative) for
+            e in entries
+        ],
+        UInt32[base_counts[e] for e in entries],
+    )
+end
+
+"""
     feature_frequency(genome, feature, frequency, n; flank = 500)
 
 Given a per-base `frequency` dictionary (as [`calculate_frequency`](@ref)
@@ -533,26 +580,20 @@ function feature_frequency(
             counts = get(frequency, scaffold_name, nothing)
             # Nonzero (base, count) pairs for this scaffold, ascending by position.
             base_indices, base_counts =
-                isnothing(counts) ? (Int[], UInt32[]) : findnz(counts)
+                isnothing(counts) ? (Int[], UInt32[]) :
+                (SparseArrays.nonzeroinds(counts), nonzeros(counts))
             scaffold_features = Dict{String,SparseVector{UInt32,Int}}()
 
             for interval in tree
                 region = _feature_region(genome, interval, flank; clip = true)
                 isnothing(region) && continue
                 feature_id, negative, region_start, region_end = region
-
-                # Slice of nonzero bases falling inside the padded region.
-                entries =
-                    searchsortedfirst(base_indices, region_start):searchsortedlast(
-                        base_indices,
-                        region_end,
-                    )
-                scaffold_features[feature_id] = sparsevec(
-                    Int[
-                        _region_index(base_indices[e], region_start, region_end, negative) for e in entries
-                    ],
-                    UInt32[base_counts[e] for e in entries],
-                    region_end - region_start + 1,
+                scaffold_features[feature_id] = _region_counts(
+                    base_indices,
+                    base_counts,
+                    region_start,
+                    region_end,
+                    negative,
                 )
             end
             scaffold_features
@@ -829,27 +870,35 @@ function feature_frequency(
     min_depth_bits = UInt32(min_depth)
     context_bits = isnothing(context) ? nothing : UInt8(context)
     features = _by_scaffold(genome, feature, FeatureLevels) do scaffold_name, tree
-        scaffold_levels = Dict{String,FeatureLevels}()
-        haskey(data, scaffold_name) || return scaffold_levels
+        haskey(data, scaffold_name) || return Dict{String,FeatureLevels}()
         calls = data[scaffold_name]
-
-        for interval in tree
-            region = _feature_region(genome, interval, flank; clip = false)
-            isnothing(region) && continue
-            feature_id, negative, region_start, region_end = region
-            scaffold_levels[feature_id] = _region_levels(
-                find_calls_in_range(calls, max(1, region_start), region_end),
-                region_start,
-                region_end,
-                negative,
-                min_depth_bits,
-                context_bits,
-            )
-        end
-        scaffold_levels
+        _scaffold_levels(genome, tree, calls, flank, min_depth_bits, context_bits)
     end
 
     return MethylationFrequency(min_depth_bits, context_bits, features)
+end
+
+"""
+Given one scaffold's features and calls, build each feature's
+[`FeatureLevels`](@ref). Returns them by feature ID. Its own function so that it
+specializes on `calls`, which `MethylationData` types abstractly.
+"""
+function _scaffold_levels(genome, tree, calls, flank, min_depth, context)
+    scaffold_levels = Dict{String,FeatureLevels}()
+    for interval in tree
+        region = _feature_region(genome, interval, flank; clip = false)
+        isnothing(region) && continue
+        feature_id, negative, region_start, region_end = region
+        scaffold_levels[feature_id] = _region_levels(
+            find_calls_in_range(calls, max(1, region_start), region_end),
+            region_start,
+            region_end,
+            negative,
+            min_depth,
+            context,
+        )
+    end
+    return scaffold_levels
 end
 
 """
@@ -1079,6 +1128,22 @@ end
 #= Metagene profiles =#
 
 """
+The body of one gene's per-base `counts` as frequencies, computed as they are
+read: element `i` is `counts[flank + i] / n_measurements`. Interpolating over it
+reads two bases per bin instead of filling a vector as long as the gene.
+"""
+struct _BodyFrequencies{C<:AbstractVector} <: AbstractVector{Float64}
+    counts::C
+    flank::Int
+    n_measurements::Int
+    body_length::Int
+end
+
+Base.size(body::_BodyFrequencies) = (body.body_length,)
+Base.@propagate_inbounds Base.getindex(body::_BodyFrequencies, base::Int) =
+    Float64(body.counts[body.flank+base]) / body.n_measurements
+
+"""
 Given a vector of per-base counts, iterate the `(position, count)` pairs that
 could contribute a nonzero frequency, ascending. A `SparseVector` yields its
 stored entries directly (a stored zero is harmless, only wasted work); any other
@@ -1125,39 +1190,39 @@ function gene_profile(
     flank::Integer = 500,
     body_bins::Integer = 100,
 )
-    region_length = length(counts)
-    region_length < 2 * flank + 2 && return nothing
+    length(counts) < 2 * flank + 2 && return nothing
+    profile = Vector{Float64}(undef, 2 * flank + body_bins)
+    return _count_profile!(profile, counts, n_measurements, flank, body_bins)
+end
+
+"""
+Given a `profile` buffer of length `2 * flank + body_bins`, overwrite it with the
+[`gene_profile`](@ref) of `counts`. Returns `profile`, so one buffer can serve
+every gene.
+"""
+function _count_profile!(profile, counts, n_measurements, flank, body_bins)
     # Interpolating onto a single point is not defined; checked up front so a
     # feature with an empty body fails the same way as a covered one.
     body_bins >= 2 ||
         throw(ArgumentError("`body_bins` must be at least 2 (got $body_bins)"))
-
-    body_length = region_length - 2 * flank
-    unmeasured = 0.0 / n_measurements
-    profile = fill(unmeasured, 2 * flank + body_bins)
-    # Allocated on the first count landing in the body, and left `nothing` when
-    # none does — an all-zero body interpolates to the fill above whatever its
-    # length.
-    body = nothing
-
+    fill!(profile, 0.0 / n_measurements)
+    body_length = length(counts) - 2 * flank
+    body_covered = false
     for (base, count) in _nonzero_bases(counts)
-        frequency = Float64(count) / n_measurements
         slot = _flank_slot(base, flank, body_length, body_bins)
-        if slot > 0
-            profile[slot] = frequency
-        else
-            isnothing(body) && (body = fill(unmeasured, body_length))
-            body[base-flank] = frequency
-        end
+        slot == 0 ? (body_covered = true) :
+        (profile[slot] = Float64(count) / n_measurements)
     end
+    # An all-zero body interpolates to the fill above, whatever its length.
+    body_covered || return profile
 
-    if !isnothing(body)
-        binned = linear_interpolation(range(0, 1; length = body_length), body).(
-            range(0, 1; length = body_bins),
-        )
-        copyto!(profile, flank + 1, binned, 1, body_bins)
+    body = _BodyFrequencies(counts, Int(flank), Int(n_measurements), body_length)
+    # `interpolate!` reads `body` in place, where `interpolate` would copy it.
+    interpolated =
+        scale(interpolate!(body, BSpline(Linear())), range(0, 1; length = body_length))
+    for (bin, point) in enumerate(range(0, 1; length = body_bins))
+        profile[flank+bin] = interpolated(point)
     end
-
     return profile
 end
 
@@ -1183,31 +1248,55 @@ function gene_profile(
     # otherwise dispatched dynamically, boxing every weight.
     weight_transform::T = identity,
 ) where {T}
-    region_length = length(feature_levels)
-    region_length < 2 * flank + 2 && return nothing
+    length(feature_levels) < 2 * flank + 2 && return nothing
 
-    n_slots = 2 * flank + body_bins
-    profile_levels = zeros(Float64, n_slots)
-    profile_weights = zeros(Float64, n_slots)
-    weighted_sums = zeros(Float64, n_slots)
-    body_length = region_length - 2 * flank
+    profile_levels = zeros(Float64, 2 * flank + body_bins)
+    profile_weights = zeros(Float64, 2 * flank + body_bins)
+    _each_slot(
+        feature_levels,
+        flank,
+        body_bins,
+        weight_by_depth,
+        weight_transform,
+    ) do slot, level, weight
+        profile_levels[slot] = level
+        profile_weights[slot] = weight
+    end
+    return (levels = profile_levels, weights = profile_weights)
+end
 
+"""
+Given one feature's levels, call `visit(slot, level, weight)` on each measured
+slot of its [`gene_profile`](@ref), ascending. Allocates nothing.
+
+**NOTE:** bases ascend, so a slot's bases are contiguous and one running total
+serves every slot.
+"""
+function _each_slot(
+    visit::V,
+    feature_levels,
+    flank::Integer,
+    body_bins::Integer,
+    weight_by_depth::Bool,
+    weight_transform::T,
+) where {V,T}
+    body_length = length(feature_levels) - 2 * flank
+    open_slot, weighted_sum, weight_sum = 0, 0.0, 0.0
     for (base, level, depth) in _base_entries(feature_levels)
         weight = weight_by_depth ? weight_of(depth, weight_transform) : 1.0
         weight == 0 && continue
 
         slot = _flank_slot(Int(base), flank, body_length, body_bins)
         slot == 0 && (slot = flank + cld((Int(base) - flank) * body_bins, body_length))
-        weighted_sums[slot] += Float64(level) * weight
-        profile_weights[slot] += weight
+        if slot != open_slot
+            open_slot > 0 && visit(open_slot, weighted_sum / weight_sum, weight_sum)
+            open_slot, weighted_sum, weight_sum = slot, 0.0, 0.0
+        end
+        weighted_sum += Float64(level) * weight
+        weight_sum += weight
     end
-
-    for slot in eachindex(profile_levels)
-        profile_weights[slot] > 0 &&
-            (profile_levels[slot] = weighted_sums[slot] / profile_weights[slot])
-    end
-
-    return (levels = profile_levels, weights = profile_weights)
+    open_slot > 0 && visit(open_slot, weighted_sum / weight_sum, weight_sum)
+    return nothing
 end
 
 """
@@ -1223,17 +1312,18 @@ function _group_profiles(
     flank::Integer = 500,
     body_bins::Integer = 100,
 ) where {F}
-    sums = zeros(Float64, n_groups, 2 * flank + body_bins)
+    # One column per group while summing, so that each gene writes contiguously.
+    sums = zeros(Float64, 2 * flank + body_bins, n_groups)
+    profile = Vector{Float64}(undef, 2 * flank + body_bins)
     n_genes = zeros(Int, n_groups)
     for (gene_id, counts) in frequency.features
         group = group_of(gene_id)
-        group == 0 && continue
-        profile = gene_profile(counts, frequency.n; flank, body_bins)
-        isnothing(profile) && continue
-        view(sums, group, :) .+= profile
+        (group == 0 || length(counts) < 2 * flank + 2) && continue
+        _count_profile!(profile, counts, frequency.n, flank, body_bins)
+        view(sums, :, group) .+= profile
         n_genes[group] += 1
     end
-    return sums ./ max.(n_genes, 1)
+    return permutedims(sums) ./ max.(n_genes, 1)
 end
 
 """
@@ -1251,36 +1341,35 @@ function _group_profiles(
     weight_by_depth::Bool = true,
     weight_transform::T = identity,
 ) where {F,T}
-    weighted_sums = zeros(Float64, n_groups, 2 * flank + body_bins)
-    weight_totals = zeros(Float64, n_groups, 2 * flank + body_bins)
+    # One column per group while summing, so that each gene writes contiguously.
+    weighted_sums = zeros(Float64, 2 * flank + body_bins, n_groups)
+    weight_totals = zeros(Float64, 2 * flank + body_bins, n_groups)
 
     for (gene_id, feature_levels) in frequency.features
         group = group_of(gene_id)
-        group == 0 && continue
-        profile = gene_profile(
-            feature_levels;
+        (group == 0 || length(feature_levels) < 2 * flank + 2) && continue
+        _each_slot(
+            feature_levels,
             flank,
             body_bins,
             weight_by_depth,
             weight_transform,
-        )
-        isnothing(profile) && continue
-
-        for slot in eachindex(profile.levels)
-            # `gene_profile` already applied `weight_transform` to each base, so
+        ) do slot, level, slot_weight
+            # `_each_slot` already applied `weight_transform` to each base, so
             # this sum is used as-is: transforming it again would give
             # `f(Σ f(depth))`, which is not a weight on any observation.
-            profile.weights[slot] == 0 && continue
-            weight = weight_by_depth ? profile.weights[slot] : 1.0
-            weighted_sums[group, slot] += profile.levels[slot] * weight
-            weight_totals[group, slot] += weight
+            weight = weight_by_depth ? slot_weight : 1.0
+            weighted_sums[slot, group] += level * weight
+            weight_totals[slot, group] += weight
         end
     end
 
-    return map(
-        (total, weight) -> weight == 0 ? NaN : total / weight,
-        weighted_sums,
-        weight_totals,
+    return permutedims(
+        map(
+            (total, weight) -> weight == 0 ? NaN : total / weight,
+            weighted_sums,
+            weight_totals,
+        ),
     )
 end
 

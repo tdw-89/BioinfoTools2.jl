@@ -562,23 +562,31 @@ function mappability_intervals(
     code = pack_bed_code(STRAND_NA)
     scaffolds = Dict{String,IntervalTreeM64}()
     for (scaffold, runs) in data.scaffolds
-        tree = IntervalTreeM64()
-        open_start, open_stop = 0, -1
-        for run in runs
-            value_of(run) < below || continue
-            if Int(run.start) == open_stop + 1
-                open_stop = Int(run.stop)
-                continue
-            end
-            open_stop >= open_start > 0 &&
-                push!(tree, IntervalValue(UInt32(open_start), UInt32(open_stop), code))
-            open_start, open_stop = Int(run.start), Int(run.stop)
+        scaffolds[scaffold] = _runs_below(runs, below, value_of, code)
+    end
+    return BedData(genome, scaffolds)
+end
+
+"""
+Given one scaffold's mappability `runs`, merge the touching ones whose `value_of`
+is under `below`. Returns them as an interval tree, each carrying `code`.
+"""
+function _runs_below(runs, below::Real, value_of::F, code::UInt64) where {F}
+    tree = IntervalTreeM64()
+    open_start, open_stop = 0, -1
+    for run in runs
+        value_of(run) < below || continue
+        if Int(run.start) == open_stop + 1
+            open_stop = Int(run.stop)
+            continue
         end
         open_stop >= open_start > 0 &&
             push!(tree, IntervalValue(UInt32(open_start), UInt32(open_stop), code))
-        scaffolds[scaffold] = tree
+        open_start, open_stop = Int(run.start), Int(run.stop)
     end
-    return BedData(genome, scaffolds)
+    open_stop >= open_start > 0 &&
+        push!(tree, IntervalValue(UInt32(open_start), UInt32(open_stop), code))
+    return tree
 end
 
 export BedData,

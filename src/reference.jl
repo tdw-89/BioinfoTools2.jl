@@ -387,9 +387,11 @@ an empty `Dict` when `feature` is not a known SO term.
 """
 function get_feature(genome::Genome, feature::Symbol)
     isnothing(SO_TERMS[feature]) && return Dict{String,IntervalTreeM64}()
-    return Dict{String,IntervalTreeM64}(
-        name => get_feature(scaffold, feature) for (name, scaffold) in genome.scaffolds
-    )
+    tasks = [
+        name => Threads.@spawn(get_feature(scaffold, feature)) for
+        (name, scaffold) in genome.scaffolds
+    ]
+    return Dict{String,IntervalTreeM64}(name => fetch(task) for (name, task) in tasks)
 end
 
 get_feature(genome::Genome, feature::AbstractString) = get_feature(genome, Symbol(feature))

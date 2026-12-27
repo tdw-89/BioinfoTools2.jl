@@ -184,7 +184,15 @@ function mappability_at(
     value_of = metric_function(metric, data.pseudocount)
     values = fill(NaN32, length(positions))
     haskey(data, scaffold) || return values
-    runs = data[scaffold]
+    return _fill_positions!(values, data[scaffold], positions, value_of)
+end
+
+"""
+Given one scaffold's `runs`, write `value_of` the run covering each of
+`positions` into `values`. Returns `values`. Its own function, like the other
+loops over a scaffold's runs, because `MappabilityData` types them abstractly.
+"""
+function _fill_positions!(values, runs, positions, value_of::F) where {F}
     for (slot, position) in enumerate(positions)
         entry = searchsortedlast(runs.start, position)
         entry > 0 && runs.stop[entry] >= position && (values[slot] = value_of(runs[entry]))
@@ -210,6 +218,14 @@ function per_base(
     values = fill(NaN32, max(0, stop_pos - start_pos + 1))
     runs = runs_in_range(data, scaffold, start_pos, stop_pos)
     isnothing(runs) && return values
+    return _fill_bases!(values, runs, start_pos, stop_pos, value_of)
+end
+
+"""
+Given the `runs` over `start_pos:stop_pos`, write `value_of` each into the bases
+of `values` it covers. Returns `values`.
+"""
+function _fill_bases!(values, runs, start_pos, stop_pos, value_of::F) where {F}
     for run in runs
         first_base = max(Int(run.start), start_pos)
         last_base = min(Int(run.stop), stop_pos)
@@ -809,24 +825,32 @@ function binned_mappability(
     value_of = metric_function(metric, data.pseudocount)
     binned = Dict{String,Vector{Float32}}()
     for (scaffold, runs) in data.scaffolds
-        n_bins = isempty(runs) ? 0 : cld(Int(runs.stop[end]), bin_size)
-        sums, weights = zeros(Float64, n_bins), zeros(Float64, n_bins)
-        for run in runs
-            value = value_of(run)
-            isfinite(value) || continue
-            for bin = cld(Int(run.start), bin_size):cld(Int(run.stop), bin_size)
-                overlap =
-                    min(Int(run.stop), bin * bin_size) -
-                    max(Int(run.start), (bin - 1) * bin_size + 1) + 1
-                sums[bin] += value * run.n_simulated * overlap
-                weights[bin] += run.n_simulated * overlap
-            end
-        end
-        binned[scaffold] = Float32.(
-            map((total, weight) -> weight == 0 ? NaN : total / weight, sums, weights),
-        )
+        binned[scaffold] = _binned_runs(runs, bin_size, value_of)
     end
     return binned
+end
+
+"""
+Given one scaffold's `runs`, average `value_of` them into `bin_size`-base bins,
+weighted by simulated reads. Returns a `Vector{Float32}`, `NaN` where unmeasured.
+"""
+function _binned_runs(runs, bin_size::Integer, value_of::F) where {F}
+    n_bins = isempty(runs) ? 0 : cld(Int(runs.stop[end]), bin_size)
+    sums, weights = zeros(Float64, n_bins), zeros(Float64, n_bins)
+    for run in runs
+        value = value_of(run)
+        isfinite(value) || continue
+        for bin = cld(Int(run.start), bin_size):cld(Int(run.stop), bin_size)
+            overlap =
+                min(Int(run.stop), bin * bin_size) -
+                max(Int(run.start), (bin - 1) * bin_size + 1) + 1
+            sums[bin] += value * run.n_simulated * overlap
+            weights[bin] += run.n_simulated * overlap
+        end
+    end
+    return Float32.(
+        map((total, weight) -> weight == 0 ? NaN : total / weight, sums, weights),
+    )
 end
 
 #= Base.show overloads =#

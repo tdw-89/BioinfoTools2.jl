@@ -1006,6 +1006,19 @@ function _divergence_of(clade::Clade, codeml, tree::Integer)
 end
 
 """
+Given the forest indices of some orthogroups, run [`_divergence_of`](@ref) for
+each on its own thread, reading codeml's files being most of the work. Returns a
+`Dict` from forest index to result.
+"""
+function _divergences(clade::Clade, codeml, trees::AbstractVector{<:Integer})
+    built = Vector{Any}(nothing, length(trees))
+    isnothing(codeml) || Threads.@threads for slot in eachindex(trees)
+        built[slot] = _divergence_of(clade, codeml, trees[slot])
+    end
+    return Dict{Int,Any}(zip(trees, built))
+end
+
+"""
 Given a leaf and its ortholog `candidates`, pick the nearest: by codeml dS when
 the divergence tree holds them all, else by OrthoFinder's branch lengths, else
 the first. Returns `(leaf, distance, basis)`, `basis` `:dS`, `:tree` or `:none`.
@@ -1049,12 +1062,13 @@ function nearest_orthologs(
     eligible(leaf) =
         forest.protein[leaf] in allowed || coalesce(_gene_id(clade, leaf), "") in allowed
     from, to, counts, distances, bases = Int32[], Int32[], Int[], Float64[], Symbol[]
-    for tree in eachindex(forest.orthogroups)
-        top = first(_tree_nodes(forest, tree))
-        mask = forest.species[top]
-        (forest.source[tree] == TREE_PAIR || mask & target == 0 || mask == target) &&
-            continue
-        divergence = _divergence_of(clade, codeml, tree)
+    shared = filter(eachindex(forest.orthogroups)) do tree
+        mask = forest.species[first(_tree_nodes(forest, tree))]
+        forest.source[tree] != TREE_PAIR && mask & target != 0 && mask != target
+    end
+    divergences = _divergences(clade, codeml, shared)
+    for tree in shared
+        divergence = divergences[tree]
         for leaf in _tree_nodes(forest, tree)
             (_is_leaf(forest, leaf) && forest.species[leaf] != target) || continue
             candidates = _ortholog_leaves(forest, leaf, target)
