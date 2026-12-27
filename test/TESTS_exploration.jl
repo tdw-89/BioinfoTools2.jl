@@ -280,10 +280,43 @@ const EX_GFF_SINGLE = joinpath(EX_DATA_DIR, "NC_003280.10.gff.gz")
                 @test cov isa Dict{String,Vector{Float64}}
                 @test haskey(cov, "NC_003280.10")
                 v = cov["NC_003280.10"]
-                # Only :gene features can match, so fractions are either 0.0
-                # (other feature types) or 1.0 (fully covered genes).
-                @test all(x -> x == 0.0 || x == 1.0, v)
-                @test count(==(1.0), v) == n_genes
+                # One value per gene: the annotation's other feature types add none.
+                @test length(scaffold.features) > n_genes
+                @test v == ones(n_genes)
+            end
+
+            @testset "each gene gets one fraction, summed over its intervals" begin
+                gff_line(type, span, id) =
+                    "c1\tx\t$type\t$(first(span))\t$(last(span))\t.\t+\t.\tID=$id\n"
+                mktempdir() do dir
+                    gff_path = joinpath(dir, "genes.gff3")
+                    bed_path = joinpath(dir, "peaks.bed")
+                    write(
+                        gff_path,
+                        "##gff-version 3\n",
+                        gff_line("gene", 101:200, "two_peaks"),
+                        gff_line("exon", 101:150, "exon_1"),
+                        gff_line("exon", 171:200, "exon_2"),
+                        gff_line("gene", 501:600, "overlapping_peaks"),
+                        gff_line("gene", 701:800, "no_peak"),
+                    )
+                    # In 1-based closed terms: 111-130 and 151-160 lie apart in the
+                    # first gene; 491-520 and 511-540 overlap, and the former also
+                    # starts before the second gene does.
+                    peaks = [(110, 130), (150, 160), (490, 520), (510, 540)]
+                    write(bed_path, join("c1\t$start\t$stop\n" for (start, stop) in peaks))
+
+                    whole, genes_only = Species("whole"), Species("genes only")
+                    add_features!(gff_path, whole)
+                    add_features!(gff_path, genes_only; feature_types = :gene)
+                    bed = load_bed(whole.genome, bed_path)
+
+                    @test coverage(bed, :gene) == Dict("c1" => [0.3, 0.4, 0.0])
+                    @test coverage(bed, :gene) ==
+                          coverage(load_bed(genes_only.genome, bed_path), :gene)
+                    @test coverage(bed, :exon) == Dict("c1" => [0.4, 0.0])
+                    @test coverage(bed, :gene; filter_zeros = true)["c1"] == [0.3, 0.4]
+                end
             end
 
             @testset "filter_zeros drops uncovered features" begin
@@ -294,8 +327,7 @@ const EX_GFF_SINGLE = joinpath(EX_DATA_DIR, "NC_003280.10.gff.gz")
 
             @testset "non-overlapping BedData → all zeros" begin
                 v = coverage(bed_empty, :gene)["NC_003280.10"]
-                @test !isempty(v)
-                @test all(==(0.0), v)
+                @test v == zeros(n_genes)
             end
 
             @testset "scaffold absent from BedData is omitted" begin

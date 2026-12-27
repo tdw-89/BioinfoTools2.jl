@@ -1,7 +1,7 @@
 module Exploration
 
 # Scoped, not a blanket `using DataFrames` — that would also pull in
-# `DataFrames.leftjoin`, colliding with `Data.leftjoin` used by `coverage`.
+# `DataFrames.leftjoin`, colliding with `Data.leftjoin`.
 using DataFrames: DataFrame, nrow
 using Interpolations
 using KernelDensity
@@ -62,41 +62,49 @@ counted from the region's far end for a `negative`-strand feature so that index
     coverage(data::BedData, feature; filter_zeros = false)
 
 Given BED intervals, score how much of each `feature`-type feature of
-`data.genome` they cover. Returns a `Dict` mapping scaffold name to its vector of
-`covered_length / feature_length` fractions in `[0, 1]`, in the scaffold's own
-feature order; scaffolds absent from `data` are omitted.
+`data.genome` they cover. Returns a `Dict` mapping scaffold name to a vector of
+`covered_length / feature_length` fractions in `[0, 1]`, one per feature in tree
+order; scaffolds absent from `data` are omitted.
 
-Set `filter_zeros = true` to drop the uncovered (`0.0`) entries.
+A base under several intervals counts once. Set `filter_zeros = true` to drop the
+uncovered (`0.0`) entries.
 """
 function coverage(
     data::BedData,
     feature::Union{AbstractString,Symbol};
     filter_zeros::Bool = false,
 )::Dict{String,Vector{Float64}}
-    intersection = Data.intersect(data.genome, data, feature)
     scaffolds = Dict{String,Vector{Float64}}()
-
-    for (scaffold_name, scaffold) in data.genome.scaffolds
-        haskey(intersection, scaffold_name) || continue
-
-        feature_tree = scaffold.features
-        fractions = Float64[]
-        sizehint!(fractions, length(feature_tree))
-        for (whole, covered) in leftjoin(feature_tree, intersection[scaffold_name])
-            if isnothing(covered)
-                push!(fractions, 0.0)
-            else
-                feature_length = whole.last - whole.first + 1
-                covered_length = covered.last - covered.first + 1
-                @assert feature_length >= covered_length
-                push!(fractions, covered_length / feature_length)
-            end
-        end
-
+    for (scaffold_name, tree) in get_feature(data.genome, feature)
+        haskey(data.scaffolds, scaffold_name) || continue
+        fractions = _covered_fractions(merge_segments(data.scaffolds[scaffold_name]), tree)
         filter_zeros && filter!(!iszero, fractions)
         scaffolds[scaffold_name] = fractions
     end
     return scaffolds
+end
+
+"""
+Given one scaffold's disjoint, sorted `(start, stop)` segments and a tree of its
+features, find the fraction of each feature's bases they cover. Returns one value
+per feature, in tree order.
+"""
+function _covered_fractions(segments::Vector{Tuple{Int,Int}}, tree)
+    fractions = sizehint!(Float64[], length(tree))
+    for interval in tree
+        feature_start, feature_stop = Int(interval.first), Int(interval.last)
+        covered = 0
+        # Disjoint segments sorted by start are sorted by stop too.
+        segment = searchsortedfirst(segments, (0, feature_start); by = last)
+        while segment <= length(segments) && segments[segment][1] <= feature_stop
+            segment_start, segment_stop = segments[segment]
+            covered +=
+                min(segment_stop, feature_stop) - max(segment_start, feature_start) + 1
+            segment += 1
+        end
+        push!(fractions, covered / (feature_stop - feature_start + 1))
+    end
+    return fractions
 end
 
 """
