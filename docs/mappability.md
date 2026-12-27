@@ -38,9 +38,16 @@ julia --project=<zarr_env> -e 'using Pkg; Pkg.add("Zarr")'
 JULIA_LOAD_PATH="@:<zarr_env>:@stdlib" julia --project=. convert.jl
 ```
 
-Unpack a tarred store (`tar -xf mappability.zarr.tar`) before converting.
+`convert_unimap`, `open_unimap_store`, and `read_unimap_locus` accept either an
+unpacked `mappability.zarr` directory, an uncompressed `mappability.zarr.tar`
+archive (read randomly without unpacking), or a UniMap run directory.
 Converting into an existing cache skips the channels it already holds, so
 re-running a conversion script is cheap.
+
+Run-level metadata, loci, tiling rows, and Parquet summary tables
+(`misplacement_summary.parquet`, `bleed_matrix.parquet`, `misplaced_sites.parquet`)
+can be queried directly without Zarr via `read_unimap_metadata`, `read_unimap_loci`,
+`read_unimap_tiling`, `read_unimap_summary`, `read_unimap_bleed`, and `read_unimap_sites`.
 
 ### Choosing channels
 

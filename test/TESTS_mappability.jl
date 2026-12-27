@@ -420,4 +420,117 @@ mp_shifted(fields, offset) = join(
         @test isnan(binned["chr1"][20])   # 19_001-20_000: between loci
         @test length(binned["chr1"]) == 36   # bins stop at the last run (nearC's locus ends at 36_000)
     end
+
+    @testset "scalar metrics and read_fai" begin
+        @test map_back(8, 10) == Float32(0.8) && isnan(map_back(0, 0))
+        @test ectopic_rate(3, 10) == Float32(0.3) && isnan(ectopic_rate(0, 0))
+        @test log2_ratio(8, 0) == Float32(log2(8.5 / 0.5)) && isnan(log2_ratio(0, 0))
+
+        fai_path = tempname() * ".fai"
+        write(fai_path, "chr1\t50000\t6\t60\t61\nchr2\t25000\t50840\t60\t61\n")
+        @test read_fai(fai_path) == Dict("chr1" => 50_000, "chr2" => 25_000)
+    end
+
+    @testset "tar-backed Zarr store and read_unimap_locus" begin
+        tar_work = mktempdir()
+        tar_path = joinpath(tar_work, "mappability.zarr.tar")
+        run(`tar -cf $tar_path -C $MP_DIR mappability.zarr`)
+
+        dir_locus = read_unimap_locus(MP_ZARR, "dupA"; L = 50, F = 200, mapq_cutoff = 2)
+        tar_locus = read_unimap_locus(tar_path, "dupA"; L = 50, F = 200, mapq_cutoff = 2)
+        @test tar_locus.locus == dir_locus.locus
+        @test tar_locus.channel == (L = 50, F = 200, mapq_cutoff = 2)
+        @test tar_locus.n_simulated == dir_locus.n_simulated
+        @test tar_locus.n_correct == dir_locus.n_correct
+        @test tar_locus.n_ectopic == dir_locus.n_ectopic
+
+        tar_cache = convert_unimap(
+            tar_path,
+            mktempdir(),
+            genome;
+            channels = [(50, 200, 2)],
+            loci = MP_LOCI,
+        )
+        tar_data = read_mappability(tar_cache; L = 50, F = 200, mapq_cutoff = 2)
+        @test all(
+            scaffold -> collect(tar_data[scaffold]) == collect(data[scaffold]),
+            keys(data),
+        )
+    end
+
+    @testset "run metadata, loci, tiling and Parquet readers" begin
+        run_dir = mktempdir()
+        mkpath(joinpath(run_dir, "loci"))
+        mkpath(joinpath(run_dir, "simulation"))
+        mkpath(joinpath(run_dir, "scores"))
+        cp(MP_LOCI, joinpath(run_dir, "loci", "loci.tsv"))
+        write(
+            joinpath(run_dir, "simulation", "regions.tsv"),
+            "locus_id\tchrom\tstart0\tend0\tstrand\tgene_start0\tgene_end0\tquery\tupstream_flank_overlaps\tdownstream_flank_overlaps\n" *
+            "dupA\tchr1\t9000\t14000\t.\t9000\t14000\tdupA\t\t\n",
+        )
+        write(
+            joinpath(run_dir, "simulation", "tiling.tsv"),
+            "region_id\tL\tF\tstep\tfirst_start0\tlast_start0\tn_starts\tn_skipped_N\tn_pairs\n" *
+            "dupA\t50\t200\t10\t8806\t13996\t520\t0\t520\n",
+        )
+        write(
+            joinpath(run_dir, "scores", "score.toml"),
+            "[reference]\nfasta = \"ref.fna\"\nsha256 = \"abc123\"\n" *
+            "[simulation.grid]\nread_lengths = [50]\nfragment_lengths = [100, 200]\n" *
+            "step = 10\norientation = \"plus\"\ndedup_channels = true\n" *
+            "[scoring]\nmapq_cutoffs = [2, 10]\ntolerance = 0\nfragment_mapq_rule = \"min\"\n",
+        )
+
+        ddb = BioinfoTools2.Data.Mappability.DuckDB
+        conn = ddb.DB()
+        try
+            sum_pq = joinpath(run_dir, "scores", "misplacement_summary.parquet")
+            bleed_pq = joinpath(run_dir, "scores", "bleed_matrix.parquet")
+            sites_pq = joinpath(run_dir, "scores", "misplaced_sites.parquet")
+            ddb.execute(
+                conn,
+                "COPY (SELECT 'dupA' AS locus_id, 'chr1' AS chrom, CAST(50 AS INT) AS L, " *
+                "CAST(200 AS INT) AS F, CAST(2 AS INT) AS mapq_cutoff, CAST(520 AS BIGINT) AS n_fragments, " *
+                "CAST(0 AS BIGINT) AS n_skipped_N, CAST(0 AS BIGINT) AS n_missing, " *
+                "CAST(2 AS BIGINT) AS n_not_proper, CAST(400 AS BIGINT) AS n_kept, " *
+                "CAST(390 AS BIGINT) AS n_correct_kept, CAST(10 AS BIGINT) AS n_wrong_kept, " *
+                "0.025 AS frac_wrong_kept, 0.75 AS frac_correct, CAST(4 AS BIGINT) AS n_ectopic_landed, " *
+                "CAST(20 AS INT) AS min_denominator) TO '$sum_pq' (FORMAT PARQUET)",
+            )
+            ddb.execute(
+                conn,
+                "COPY (SELECT 'dupA' AS origin_locus, 'dupB' AS dest_locus, CAST(50 AS INT) AS L, " *
+                "CAST(200 AS INT) AS F, CAST(2 AS INT) AS mapq_cutoff, CAST(10 AS BIGINT) AS n_fragments) " *
+                "TO '$bleed_pq' (FORMAT PARQUET)",
+            )
+            ddb.execute(
+                conn,
+                "COPY (SELECT 'dupA' AS origin_locus, CAST(50 AS INT) AS L, 'chr2' AS dest_chrom, " *
+                "CAST(1000 AS BIGINT) AS dest_bin_start0, CAST(2000 AS BIGINT) AS dest_bin_end0, " *
+                "'dupB' AS dest_locus, CAST(6 AS INT) AS fragment_mapq, CAST(10 AS BIGINT) AS n_fragments) " *
+                "TO '$sites_pq' (FORMAT PARQUET)",
+            )
+        finally
+            ddb.close(conn)
+        end
+
+        meta = read_unimap_metadata(run_dir)
+        @test meta.reference.sha256 == "abc123"
+        @test meta.grid.max_insert == 200 && meta.scoring.mapq_cutoffs == [2, 10]
+
+        loaded_loci = read_unimap_loci(run_dir; store = store)
+        @test length(loaded_loci) == length(store_loci)
+        @test first(loaded_loci).zarr_offset == Int(first(store_loci)["offset"])
+
+        trow = read_unimap_tiling(run_dir, "dupA"; L = 50, F = 200)
+        @test !isnothing(trow) && trow.first_start0 == 8806 && trow.n_skipped_N == 0
+
+        sdf = read_unimap_summary(run_dir; locus_id = "dupA", L = 50, F = 200, mapq_cutoff = 2)
+        bdf = read_unimap_bleed(run_dir; locus_id = "dupB", L = 50, F = 200, mapq_cutoff = 2)
+        stdf = read_unimap_sites(run_dir; locus_id = "dupA", L = 50)
+        @test size(sdf, 1) == 1 && sdf.n_correct_kept[1] == 390
+        @test size(bdf, 1) == 1 && bdf.origin_locus[1] == "dupA"
+        @test size(stdf, 1) == 1 && stdf.dest_chrom[1] == "chr2"
+    end
 end

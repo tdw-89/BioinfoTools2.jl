@@ -23,7 +23,8 @@ using BioinfoTools2.Data.Mappability:
     scaffold_table,
     write_cache_index,
     write_mappability_arrow
-import BioinfoTools2.Data.Mappability: convert_unimap
+import BioinfoTools2.Data.Mappability:
+    close_unimap_store, convert_unimap, open_unimap_store, read_unimap_locus
 
 """Store rows read per call; caps a read of a Mb-scale locus at ~250 MB."""
 const BLOCK_ROWS = 262_144
@@ -237,15 +238,221 @@ function _convert_scaffold(arrays, scaffold_loci, indices)
     return runs
 end
 
+#= Read-only POSIX USTAR store for mappability.zarr.tar =#
+
 """
-Given a UniMap store's path, open it and read what conversion needs. Returns
-`(store, attrs, grid, loci)`, `grid` holding `read_lengths`, `fragment_lengths`
-and `mapq_cutoffs`; throws when the store has no count arrays.
+Read-only `Zarr.ZarrCore.AbstractStore` backed by an uncompressed POSIX USTAR
+`mappability.zarr.tar` archive. Indexes headers once on open so chunks can be
+read randomly without unpacking.
+"""
+mutable struct TarZarrStore <: Zarr.ZarrCore.AbstractStore
+    tar_path::String
+    prefix::String
+    stream::IOStream
+    io_lock::ReentrantLock
+    entries::Dict{String,Tuple{Int64,Int64}}
+end
+
+"""Parse an octal integer field from a 512-byte POSIX tar header."""
+function _parse_tar_octal(buffer::AbstractVector{UInt8})::Int64
+    text = strip(String(copy(buffer)), ['\0', ' '])
+    isempty(text) && return Int64(0)
+    return parse(Int64, text; base = 8)
+end
+
+"""Decode a null-terminated ASCII string from a tar header slice."""
+function _tar_cstr(buffer::AbstractVector{UInt8})::String
+    zero_index = findfirst(==(0x00), buffer)
+    stop_index = isnothing(zero_index) ? length(buffer) : zero_index - 1
+    return stop_index == 0 ? "" : String(buffer[1:stop_index])
+end
+
+"""Scan a POSIX USTAR tar file into `path => (data_offset, n_bytes)` entries."""
+function _index_tar_entries(tar_path::AbstractString)
+    stream = open(tar_path, "r")
+    raw_entries = Dict{String,Tuple{Int64,Int64}}()
+    header = Vector{UInt8}(undef, 512)
+    file_size = stat(tar_path).size
+    position = Int64(0)
+    while position + 512 <= file_size
+        seek(stream, position)
+        read!(stream, header)
+        all(==(0x00), header) && break
+        entry_name = _tar_cstr(@view header[1:100])
+        ustar_prefix = _tar_cstr(@view header[346:500])
+        full_name = lstrip(
+            isempty(ustar_prefix) ? entry_name : string(ustar_prefix, "/", entry_name),
+            '/',
+        )
+        n_bytes = _parse_tar_octal(@view header[125:136])
+        typeflag = header[157]
+        data_offset = position + Int64(512)
+        if typeflag == UInt8('0') || typeflag == 0x00
+            raw_entries[full_name] = (data_offset, n_bytes)
+        end
+        position = data_offset + cld(n_bytes, Int64(512)) * Int64(512)
+    end
+    return (stream, raw_entries)
+end
+
+"""Open an uncompressed `.zarr.tar` archive as a [`TarZarrStore`](@ref)."""
+function TarZarrStore(tar_path::AbstractString)
+    stream, raw_entries = _index_tar_entries(tar_path)
+    prefix = ""
+    for entry_key in keys(raw_entries)
+        if endswith(entry_key, "/.zgroup") || endswith(entry_key, "/.zmetadata")
+            prefix = String(entry_key[1:(findlast('/', entry_key) - 1)])
+            break
+        end
+    end
+    strip_prefix = isempty(prefix) ? "" : prefix * "/"
+    entries = Dict{String,Tuple{Int64,Int64}}()
+    for (entry_key, location) in raw_entries
+        relative_key =
+            isempty(strip_prefix) ? entry_key :
+            (
+                startswith(entry_key, strip_prefix) ?
+                entry_key[(ncodeunits(strip_prefix) + 1):end] : entry_key
+            )
+        entries[relative_key] = location
+    end
+    return TarZarrStore(String(tar_path), prefix, stream, ReentrantLock(), entries)
+end
+
+Base.close(store::TarZarrStore) = close(store.stream)
+
+function Base.getindex(store::TarZarrStore, key::String)
+    location = get(store.entries, lstrip(key, '/'), nothing)
+    isnothing(location) && return nothing
+    data_offset, n_bytes = location
+    return lock(store.io_lock) do
+        seek(store.stream, data_offset)
+        return read(store.stream, n_bytes)
+    end
+end
+
+function Zarr.ZarrCore.subdirs(store::TarZarrStore, path)
+    prefix = isempty(path) ? "" : rstrip(lstrip(String(path), '/'), '/') * "/"
+    children = Set{String}()
+    for entry_key in keys(store.entries)
+        startswith(entry_key, prefix) || continue
+        remainder = SubString(entry_key, ncodeunits(prefix) + 1)
+        slash_index = findfirst('/', remainder)
+        isnothing(slash_index) || push!(children, String(SubString(remainder, 1, slash_index - 1)))
+    end
+    return sort!(collect(children))
+end
+
+function Zarr.ZarrCore.subkeys(store::TarZarrStore, path)
+    prefix = isempty(path) ? "" : rstrip(lstrip(String(path), '/'), '/') * "/"
+    leaves = String[]
+    for entry_key in keys(store.entries)
+        startswith(entry_key, prefix) || continue
+        remainder = SubString(entry_key, ncodeunits(prefix) + 1)
+        occursin('/', remainder) || push!(leaves, String(remainder))
+    end
+    return sort!(leaves)
+end
+
+function Zarr.ZarrCore.storagesize(store::TarZarrStore, path)
+    prefix = isempty(path) ? "" : rstrip(lstrip(String(path), '/'), '/') * "/"
+    total_bytes = Int64(0)
+    for (entry_key, (_, n_bytes)) in store.entries
+        (isempty(prefix) || startswith(entry_key, prefix)) && (total_bytes += n_bytes)
+    end
+    return total_bytes
+end
+
+"""Resolve a Zarr directory, `.zarr.tar` file, or UniMap run directory to its store path."""
+function _resolve_zarr_path(path::AbstractString)
+    resolved = String(path)
+    if isdir(resolved) && !isfile(joinpath(resolved, ".zgroup"))
+        for candidate in (
+            joinpath(resolved, "scores", "mappability.zarr"),
+            joinpath(resolved, "scores", "mappability.zarr.tar"),
+            joinpath(resolved, "mappability.zarr"),
+            joinpath(resolved, "mappability.zarr.tar"),
+        )
+            if ispath(candidate)
+                resolved = candidate
+                break
+            end
+        end
+    end
+    return resolved
+end
+
+function open_unimap_store(path::AbstractString)
+    resolved = _resolve_zarr_path(path)
+    if isfile(resolved) && endswith(resolved, ".tar")
+        tar_store = TarZarrStore(resolved)
+        consolidated = haskey(tar_store.entries, ".zmetadata")
+        return zopen(tar_store, "r"; consolidated = consolidated)
+    elseif isdir(resolved)
+        consolidated = isfile(joinpath(resolved, ".zmetadata"))
+        return zopen(resolved, "r"; consolidated = consolidated)
+    end
+    throw(ArgumentError("no mappability.zarr or mappability.zarr.tar found at \"$path\""))
+end
+
+function close_unimap_store(group)
+    group.storage isa TarZarrStore && close(group.storage)
+    return nothing
+end
+
+function read_unimap_locus(
+    group::Zarr.ZGroup,
+    locus_id::AbstractString;
+    L::Integer,
+    F::Integer,
+    mapq_cutoff::Integer,
+)
+    all(name -> haskey(group.arrays, name), ("n_simulated", "n_correct", "n_ectopic")) ||
+        throw(ArgumentError("store has no UniMap count arrays"))
+    attrs = group.attrs
+    store_loci = _store_loci(attrs)
+    locus_index = findfirst(entry -> entry.id == locus_id, store_loci)
+    isnothing(locus_index) &&
+        throw(ArgumentError("locus \"$locus_id\" is not in this UniMap store"))
+    read_lengths = Int.(attrs["read_lengths"])
+    fragment_lengths = Int.(attrs["fragment_lengths"])
+    cutoffs = Int.(attrs["mapq_cutoffs"])
+    idx_L = findfirst(==(L), read_lengths)
+    idx_F = findfirst(==(F), fragment_lengths)
+    idx_Q = findfirst(==(mapq_cutoff), cutoffs)
+    (isnothing(idx_L) || isnothing(idx_F) || isnothing(idx_Q)) &&
+        throw(ArgumentError("channel ($L, $F, $mapq_cutoff) is not on the store's grid"))
+    locus = store_loci[locus_index]
+    rows = _locus_rows(locus, locus.start0, locus.end0)
+    return (
+        locus = locus,
+        channel = MappabilityChannel((Int(L), Int(F), Int(mapq_cutoff))),
+        n_simulated = collect(group["n_simulated"][rows, idx_F, idx_L]),
+        n_correct = collect(group["n_correct"][rows, idx_F, idx_Q, idx_L]),
+        n_ectopic = collect(group["n_ectopic"][rows, idx_F, idx_Q, idx_L]),
+        pseudocount = Float64(get(attrs, "log_ratio_pseudocount", 0.5)),
+    )
+end
+
+function read_unimap_locus(path::AbstractString, locus_id::AbstractString; kwargs...)
+    group = open_unimap_store(path)
+    try
+        return read_unimap_locus(group, locus_id; kwargs...)
+    finally
+        close_unimap_store(group)
+    end
+end
+
+"""
+Given a UniMap store's path (directory, `.zarr.tar`, or run directory), open it
+and read what conversion needs. Returns `(store, attrs, grid, loci)`.
 """
 function _open_store(zarr_path::AbstractString)
-    store = zopen(zarr_path; consolidated = isfile(joinpath(zarr_path, ".zmetadata")))
-    all(name -> haskey(store.arrays, name), ("n_simulated", "n_correct", "n_ectopic")) ||
+    store = open_unimap_store(zarr_path)
+    if !all(name -> haskey(store.arrays, name), ("n_simulated", "n_correct", "n_ectopic"))
+        close_unimap_store(store)
         throw(ArgumentError("\"$zarr_path\" has no UniMap count arrays"))
+    end
     attrs = store.attrs
     grid = (
         read_lengths = Int.(attrs["read_lengths"]),
@@ -351,68 +558,78 @@ function convert_unimap(
         ),
     )
     store, attrs, grid, store_loci = _open_store(zarr_path)
-    gene_spans = isnothing(loci) ? nothing : _read_gene_spans(loci, store_loci)
-    genome_match = _match_genome(genome, store_loci, gene_spans)
-    indices = _channel_indices(
-        channels,
-        grid.read_lengths,
-        grid.fragment_lengths,
-        grid.mapq_cutoffs,
-    )
-
-    manifest = _existing_cache(cache_dir, attrs, grid, overwrite)
-    if isnothing(manifest)
-        manifest = _new_manifest(zarr_path, attrs, grid, store_loci, genome_match, compress)
-        by_chrom = unique(locus.chrom for locus in store_loci)
-        stems = scaffold_stems(by_chrom)
-    else
-        # Adding to a cache: same file names, same compression, only new channels.
-        stems = scaffold_table(cache_dir)
-        compress = manifest["compress"] == "none" ? nothing : Symbol(manifest["compress"])
-        filter!(
-            ((iL, iF, ic),) -> !(
-                [grid.read_lengths[iL], grid.fragment_lengths[iF], grid.mapq_cutoffs[ic]] in manifest["channels"]
-            ),
-            indices,
+    try
+        gene_spans = isnothing(loci) ? nothing : _read_gene_spans(loci, store_loci)
+        genome_match = _match_genome(genome, store_loci, gene_spans)
+        indices = _channel_indices(
+            channels,
+            grid.read_lengths,
+            grid.fragment_lengths,
+            grid.mapq_cutoffs,
         )
-        isempty(indices) && return cache_dir
+
+        manifest = _existing_cache(cache_dir, attrs, grid, overwrite)
+        if isnothing(manifest)
+            manifest =
+                _new_manifest(zarr_path, attrs, grid, store_loci, genome_match, compress)
+            by_chrom = unique(locus.chrom for locus in store_loci)
+            stems = scaffold_stems(by_chrom)
+        else
+            # Adding to a cache: same file names, same compression, only new channels.
+            stems = scaffold_table(cache_dir)
+            compress =
+                manifest["compress"] == "none" ? nothing : Symbol(manifest["compress"])
+            filter!(
+                ((iL, iF, ic),) -> !(
+                    [
+                        grid.read_lengths[iL],
+                        grid.fragment_lengths[iF],
+                        grid.mapq_cutoffs[ic],
+                    ] in manifest["channels"]
+                ),
+                indices,
+            )
+            isempty(indices) && return cache_dir
+        end
+        channel_list = [
+            MappabilityChannel((
+                grid.read_lengths[iL],
+                grid.fragment_lengths[iF],
+                grid.mapq_cutoffs[ic],
+            )) for (iL, iF, ic) in indices
+        ]
+
+        by_scaffold = Dict{String,Vector{eltype(store_loci)}}()
+        foreach(
+            locus -> push!(get!(by_scaffold, locus.chrom, eltype(store_loci)[]), locus),
+            store_loci,
+        )
+        arrays = (
+            n_simulated = store["n_simulated"],
+            n_correct = store["n_correct"],
+            n_ectopic = store["n_ectopic"],
+        )
+        run_counts = _write_channels(
+            cache_dir,
+            arrays,
+            by_scaffold,
+            stems,
+            indices,
+            channel_list,
+            compress,
+        )
+
+        append!(
+            manifest["channels"],
+            [[channel.L, channel.F, channel.mapq_cutoff] for channel in channel_list],
+        )
+        append!(manifest["n_runs"], run_counts)
+        manifest["updated"] = Libc.strftime("%Y-%m-%dT%H:%M:%S", time())
+        write_cache_index(cache_dir, stems, manifest)
+        return cache_dir
+    finally
+        close_unimap_store(store)
     end
-    channel_list = [
-        MappabilityChannel((
-            grid.read_lengths[iL],
-            grid.fragment_lengths[iF],
-            grid.mapq_cutoffs[ic],
-        )) for (iL, iF, ic) in indices
-    ]
-
-    by_scaffold = Dict{String,Vector{eltype(store_loci)}}()
-    foreach(
-        locus -> push!(get!(by_scaffold, locus.chrom, eltype(store_loci)[]), locus),
-        store_loci,
-    )
-    arrays = (
-        n_simulated = store["n_simulated"],
-        n_correct = store["n_correct"],
-        n_ectopic = store["n_ectopic"],
-    )
-    run_counts = _write_channels(
-        cache_dir,
-        arrays,
-        by_scaffold,
-        stems,
-        indices,
-        channel_list,
-        compress,
-    )
-
-    append!(
-        manifest["channels"],
-        [[channel.L, channel.F, channel.mapq_cutoff] for channel in channel_list],
-    )
-    append!(manifest["n_runs"], run_counts)
-    manifest["updated"] = Libc.strftime("%Y-%m-%dT%H:%M:%S", time())
-    write_cache_index(cache_dir, stems, manifest)
-    return cache_dir
 end
 
 end

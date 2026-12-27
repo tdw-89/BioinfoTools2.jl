@@ -10,6 +10,9 @@ See `docs/mappability.md` for the layout and the reasons for it.
 module Mappability
 
 using Arrow
+using CSV
+using DataFrames
+using DuckDB
 using StructArrays
 using TOML
 
@@ -67,22 +70,43 @@ n_runs(data::MappabilityData) = sum(length, values(data.scaffolds); init = 0)
 Given a run, the fraction of its simulated fragments placed back correctly.
 Returns `NaN32` when nothing was simulated there.
 """
-map_back(run) = run.n_simulated == 0 ? NaN32 : Float32(run.n_correct / run.n_simulated)
+map_back(run) = map_back(run.n_correct, run.n_simulated)
+
+"""
+Given integer counts `n_correct` and `n_simulated`, return the map-back fraction
+as `Float32`, or `NaN32` when `n_simulated == 0`.
+"""
+map_back(n_correct::Integer, n_simulated::Integer) =
+    n_simulated == 0 ? NaN32 : Float32(n_correct / n_simulated)
 
 """
 Given a run, misplaced fragments landing on it per fragment simulated there.
 Returns `NaN32` when nothing was simulated there.
 """
-ectopic_rate(run) = run.n_simulated == 0 ? NaN32 : Float32(run.n_ectopic / run.n_simulated)
+ectopic_rate(run) = ectopic_rate(run.n_ectopic, run.n_simulated)
+
+"""
+Given integer counts `n_ectopic` and `n_simulated`, return the ectopic landing
+rate as `Float32`, or `NaN32` when `n_simulated == 0`.
+"""
+ectopic_rate(n_ectopic::Integer, n_simulated::Integer) =
+    n_simulated == 0 ? NaN32 : Float32(n_ectopic / n_simulated)
 
 """
 Given a run, `log2((n_correct + pseudocount) / (n_ectopic + pseudocount))`, the
 log2 odds that a kept fragment there is native (UniMap's definition). Returns
 `NaN32` when both counts are zero.
 """
-log2_ratio(run, pseudocount::Real) =
-    run.n_correct == 0 && run.n_ectopic == 0 ? NaN32 :
-    Float32(log2((run.n_correct + pseudocount) / (run.n_ectopic + pseudocount)))
+log2_ratio(run, pseudocount::Real) = log2_ratio(run.n_correct, run.n_ectopic, pseudocount)
+
+"""
+Given integer counts `n_correct` and `n_ectopic` with `pseudocount` (default `0.5`),
+return `log2((n_correct + pseudocount) / (n_ectopic + pseudocount))` as `Float32`,
+or `NaN32` when both counts are zero.
+"""
+log2_ratio(n_correct::Integer, n_ectopic::Integer, pseudocount::Real = 0.5) =
+    n_correct == 0 && n_ectopic == 0 ? NaN32 :
+    Float32(log2((n_correct + pseudocount) / (n_ectopic + pseudocount)))
 
 """
 Given a Bowtie2 MAPQ, the probability that a fragment with it was placed
@@ -409,13 +433,307 @@ end
     convert_unimap(zarr_path, cache_dir, genome; channels, loci = nothing,
                    compress = :zstd, overwrite = false)
 
-Given a UniMap `mappability.zarr` and the `Genome` it was built against, convert
-`channels` — `(L, F, mapq_cutoff)` tuples, or `:all` — into a run cache at
-`cache_dir`; a cache of the same store there gains the channels it lacks. **Needs
-`using Zarr`.** `loci` (UniMap's `loci.tsv`) makes the genome check exact. Returns
-`cache_dir`. **NOTE:** each call reads the whole store; see `docs/mappability.md` for sizes.
+Given a UniMap `mappability.zarr` (directory, `.zarr.tar` archive, or run
+directory) and the `Genome` it was built against, convert `channels` into an
+Arrow run cache at `cache_dir`. **Needs `using Zarr`.** Returns `cache_dir`.
 """
 function convert_unimap end
+
+"""
+    open_unimap_store(path) -> Zarr.ZGroup
+
+Given a `mappability.zarr` directory, `mappability.zarr.tar` archive, or UniMap
+run directory, open its Zarr group read-only without unpacking `.tar` archives.
+**Needs `using Zarr`.** Close tar-backed stores with [`close_unimap_store`](@ref).
+"""
+function open_unimap_store end
+
+"""
+    close_unimap_store(store)
+
+Given a Zarr group returned by [`open_unimap_store`](@ref), close any underlying
+archive handle. A no-op for directory-backed stores. **Needs `using Zarr`.**
+"""
+function close_unimap_store end
+
+"""
+    read_unimap_locus(path_or_store, locus_id; L, F, mapq_cutoff)
+
+Given a UniMap store (path or open `ZGroup`) and `locus_id`, read raw per-base
+counts for one `(L, F, mapq_cutoff)` channel directly without Arrow conversion.
+**Needs `using Zarr`.** Returns `(; locus, channel, n_simulated, n_correct, n_ectopic, pseudocount)`.
+"""
+function read_unimap_locus end
+
+#= UniMap run directory readers (metadata, loci, tiling, Parquet summaries) =#
+
+"""
+One target locus from a UniMap `loci.tsv` (0-based half-open `[start0, end0)`),
+paired with its 0-based `zarr_offset` along `mappability.zarr`'s `position` axis.
+"""
+struct UnimapLocus
+    locus_id::String
+    chrom::String
+    start0::Int
+    end0::Int
+    strand::Char
+    gene_start0::Int
+    gene_end0::Int
+    zarr_offset::Int
+end
+
+Base.length(locus::UnimapLocus) = locus.end0 - locus.start0
+
+"""Resolve the first existing relative candidate path under `run_dir`."""
+function _resolve_run_file(run_dir::AbstractString, candidates::Tuple{Vararg{String}})
+    for relative_path in candidates
+        candidate = joinpath(run_dir, relative_path)
+        isfile(candidate) && return candidate
+    end
+    return nothing
+end
+
+"""
+    read_unimap_metadata(run_dir)
+
+Given a UniMap or Nextflow `mappability` run directory, parse `score.toml` (and
+`simulate.toml` when present). Returns a named tuple holding `reference`, `grid`,
+`scoring`, `alignment`, and `bam_stats`.
+"""
+function read_unimap_metadata(run_dir::AbstractString)
+    score_path = _resolve_run_file(run_dir, ("scores/score.toml", "score.toml"))
+    sim_path = _resolve_run_file(run_dir, ("simulation/simulate.toml", "simulate.toml"))
+    isnothing(score_path) && isnothing(sim_path) &&
+        throw(ArgumentError("no score.toml or simulate.toml found under \"$run_dir\""))
+    score_meta = isnothing(score_path) ? Dict{String,Any}() : TOML.parsefile(score_path)
+    sim_meta = isnothing(sim_path) ? Dict{String,Any}() : TOML.parsefile(sim_path)
+    ref_raw = get(score_meta, "reference", get(sim_meta, "reference", Dict{String,Any}()))
+    grid_raw = haskey(score_meta, "simulation") ? score_meta["simulation"]["grid"] :
+               get(sim_meta, "grid", Dict{String,Any}())
+    scoring_raw = get(score_meta, "scoring", Dict{String,Any}())
+    fragment_lengths = Int.(grid_raw["fragment_lengths"])
+    return (
+        reference = (
+            fasta = String(ref_raw["fasta"]),
+            sha256 = String(ref_raw["sha256"]),
+        ),
+        grid = (
+            read_lengths = Int.(grid_raw["read_lengths"]),
+            fragment_lengths = fragment_lengths,
+            max_insert = maximum(fragment_lengths),
+            step = Int(grid_raw["step"]),
+            orientation = String(grid_raw["orientation"]),
+            dedup_channels = Bool(get(grid_raw, "dedup_channels", false)),
+        ),
+        scoring = isempty(scoring_raw) ? nothing : (
+            mapq_cutoffs = Int.(scoring_raw["mapq_cutoffs"]),
+            tolerance = Int(scoring_raw["tolerance"]),
+            fragment_mapq_rule = Symbol(scoring_raw["fragment_mapq_rule"]),
+            site_bin = Int(get(scoring_raw, "site_bin", 1000)),
+        ),
+        alignment = get(score_meta, "alignment", nothing),
+        bam_stats = get(score_meta, "bam_stats", nothing),
+    )
+end
+
+"""
+    read_unimap_loci(run_dir; store = nothing) -> Vector{UnimapLocus}
+
+Given a UniMap run directory (or direct `loci.tsv` path), load every target locus.
+Populates `zarr_offset` from `store.attrs["loci"]` when `store` is supplied, else
+from cumulative locus lengths.
+"""
+function read_unimap_loci(
+    run_dir::AbstractString;
+    store = nothing,
+)::Vector{UnimapLocus}
+    loci_path = isfile(run_dir) ? String(run_dir) :
+                _resolve_run_file(run_dir, ("loci/loci.tsv", "simulation/loci.tsv", "loci.tsv"))
+    isnothing(loci_path) &&
+        throw(ArgumentError("no loci.tsv found under \"$run_dir\""))
+    table = CSV.read(loci_path, DataFrame; delim = '\t', stringtype = String)
+    offset_map = Dict{String,Int}()
+    if !isnothing(store) && haskey(store.attrs, "loci")
+        for entry in store.attrs["loci"]
+            offset_map[String(entry["locus_id"])] = Int(entry["offset"])
+        end
+    end
+    loci = Vector{UnimapLocus}(undef, nrow(table))
+    running_offset = 0
+    for row_index in 1:nrow(table)
+        locus_id = String(table.locus_id[row_index])
+        start0 = Int(table.start0[row_index])
+        end0 = Int(table.end0[row_index])
+        strand_text = String(table.strand[row_index])
+        strand = isempty(strand_text) ? '.' : first(strand_text)
+        zarr_offset = get(offset_map, locus_id, running_offset)
+        loci[row_index] = UnimapLocus(
+            locus_id,
+            String(table.chrom[row_index]),
+            start0,
+            end0,
+            strand,
+            Int(table.gene_start0[row_index]),
+            Int(table.gene_end0[row_index]),
+            zarr_offset,
+        )
+        running_offset += end0 - start0
+    end
+    return loci
+end
+
+"""Resolve the simulation `region_id` containing `locus_id` in `regions.tsv`."""
+function _region_id_for_locus(run_dir::AbstractString, locus_id::AbstractString)
+    regions_path = _resolve_run_file(run_dir, ("simulation/regions.tsv", "regions.tsv"))
+    isnothing(regions_path) && return locus_id
+    for (line_number, line) in enumerate(eachline(regions_path))
+        line_number == 1 && continue
+        fields = split(line, '\t')
+        length(fields) >= 8 || continue
+        query_field = fields[8]
+        if query_field == locus_id || locus_id in split(query_field, ',')
+            return String(fields[1])
+        end
+    end
+    return nothing
+end
+
+"""
+    read_unimap_tiling(run_dir, locus_id; L, F)
+
+Given a UniMap run directory and `locus_id`, resolve its simulation region in
+`regions.tsv` and stream-read the matching `(region_id, L, F)` row of `tiling.tsv`.
+Returns a named tuple or `nothing` when absent.
+"""
+function read_unimap_tiling(
+    run_dir::AbstractString,
+    locus_id::AbstractString;
+    L::Integer,
+    F::Integer,
+)
+    tiling_path = _resolve_run_file(run_dir, ("simulation/tiling.tsv", "tiling.tsv"))
+    isnothing(tiling_path) && return nothing
+    region_id = _region_id_for_locus(run_dir, locus_id)
+    isnothing(region_id) && return nothing
+    read_text, frag_text = string(L), string(F)
+    for (line_number, line) in enumerate(eachline(tiling_path))
+        line_number == 1 && continue
+        startswith(line, region_id) || continue
+        fields = split(line, '\t')
+        if fields[1] == region_id && fields[2] == read_text && fields[3] == frag_text
+            return (
+                region_id = String(fields[1]),
+                L = parse(Int, fields[2]),
+                F = parse(Int, fields[3]),
+                step = parse(Int, fields[4]),
+                first_start0 = parse(Int, fields[5]),
+                last_start0 = parse(Int, fields[6]),
+                n_starts = parse(Int, fields[7]),
+                n_skipped_N = parse(Int, fields[8]),
+                n_pairs = parse(Int, fields[9]),
+            )
+        end
+    end
+    return nothing
+end
+
+"""Execute a parameterized DuckDB query over one Parquet file and return a `DataFrame`."""
+function _query_parquet(filepath::AbstractString, clauses::Vector{String}, params::Vector{Any})
+    sql_path = replace(String(filepath), "'" => "''")
+    where_sql = isempty(clauses) ? "" : " WHERE " * join(clauses, " AND ")
+    sql = "SELECT * FROM read_parquet('$sql_path')$where_sql"
+    database = DuckDB.DB()
+    try
+        return DataFrame(DuckDB.execute(database, sql, params))
+    finally
+        DuckDB.close(database)
+    end
+end
+
+"""
+    read_unimap_summary(run_dir; locus_id = nothing, L = nothing, F = nothing,
+                        mapq_cutoff = nothing) -> DataFrame
+
+Given a UniMap run directory (or Parquet file path), query
+`misplacement_summary.parquet` via DuckDB with optional pushdown filters.
+"""
+function read_unimap_summary(
+    run_dir::AbstractString;
+    locus_id::Union{Nothing,AbstractString} = nothing,
+    L::Union{Nothing,Integer} = nothing,
+    F::Union{Nothing,Integer} = nothing,
+    mapq_cutoff::Union{Nothing,Integer} = nothing,
+)::DataFrame
+    filepath = isfile(run_dir) ? String(run_dir) :
+               _resolve_run_file(
+                   run_dir,
+                   ("scores/misplacement_summary.parquet", "misplacement_summary.parquet"),
+               )
+    isnothing(filepath) && return DataFrame()
+    clauses, params = String[], Any[]
+    isnothing(locus_id) || (push!(clauses, "locus_id = ?"); push!(params, String(locus_id)))
+    isnothing(L) || (push!(clauses, "L = ?"); push!(params, Int32(L)))
+    isnothing(F) || (push!(clauses, "F = ?"); push!(params, Int32(F)))
+    isnothing(mapq_cutoff) ||
+        (push!(clauses, "mapq_cutoff = ?"); push!(params, Int32(mapq_cutoff)))
+    return _query_parquet(filepath, clauses, params)
+end
+
+"""
+    read_unimap_bleed(run_dir; locus_id = nothing, L = nothing, F = nothing,
+                      mapq_cutoff = nothing) -> DataFrame
+
+Given a UniMap run directory (or Parquet file path), query `bleed_matrix.parquet`
+via DuckDB. When `locus_id` is given, keeps rows where it is origin or destination.
+"""
+function read_unimap_bleed(
+    run_dir::AbstractString;
+    locus_id::Union{Nothing,AbstractString} = nothing,
+    L::Union{Nothing,Integer} = nothing,
+    F::Union{Nothing,Integer} = nothing,
+    mapq_cutoff::Union{Nothing,Integer} = nothing,
+)::DataFrame
+    filepath = isfile(run_dir) ? String(run_dir) :
+               _resolve_run_file(
+                   run_dir,
+                   ("scores/bleed_matrix.parquet", "bleed_matrix.parquet"),
+               )
+    isnothing(filepath) && return DataFrame()
+    clauses, params = String[], Any[]
+    if !isnothing(locus_id)
+        push!(clauses, "(origin_locus = ? OR dest_locus = ?)")
+        push!(params, String(locus_id), String(locus_id))
+    end
+    isnothing(L) || (push!(clauses, "L = ?"); push!(params, Int32(L)))
+    isnothing(F) || (push!(clauses, "F = ?"); push!(params, Int32(F)))
+    isnothing(mapq_cutoff) ||
+        (push!(clauses, "mapq_cutoff = ?"); push!(params, Int32(mapq_cutoff)))
+    return _query_parquet(filepath, clauses, params)
+end
+
+"""
+    read_unimap_sites(run_dir; locus_id = nothing, L = nothing) -> DataFrame
+
+Given a UniMap run directory (or Parquet file path), query `misplaced_sites.parquet`
+via DuckDB with optional `locus_id` (origin) and `L` filters.
+"""
+function read_unimap_sites(
+    run_dir::AbstractString;
+    locus_id::Union{Nothing,AbstractString} = nothing,
+    L::Union{Nothing,Integer} = nothing,
+)::DataFrame
+    filepath = isfile(run_dir) ? String(run_dir) :
+               _resolve_run_file(
+                   run_dir,
+                   ("scores/misplaced_sites.parquet", "misplaced_sites.parquet"),
+               )
+    isnothing(filepath) && return DataFrame()
+    clauses, params = String[], Any[]
+    isnothing(locus_id) ||
+        (push!(clauses, "origin_locus = ?"); push!(params, String(locus_id)))
+    isnothing(L) || (push!(clauses, "L = ?"); push!(params, Int32(L)))
+    return _query_parquet(filepath, clauses, params)
+end
 
 #= Masking and summaries =#
 
@@ -543,8 +861,10 @@ end
 export MappabilityRun,
     MappabilityChannel,
     MappabilityData,
+    UnimapLocus,
     append_runs!,
     binned_mappability,
+    close_unimap_store,
     convert_unimap,
     ectopic_rate,
     expand_counts,
@@ -557,9 +877,17 @@ export MappabilityRun,
     mask_calls,
     metric_function,
     n_runs,
+    open_unimap_store,
     per_base,
     read_mappability,
     read_mappability_arrow,
+    read_unimap_bleed,
+    read_unimap_loci,
+    read_unimap_locus,
+    read_unimap_metadata,
+    read_unimap_sites,
+    read_unimap_summary,
+    read_unimap_tiling,
     runs_in_range,
     write_mappability_arrow
 

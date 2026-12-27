@@ -767,6 +767,24 @@ function protein_gene_map(gff_path::String; sanitize_ids::Bool = true)
     return proteins
 end
 
+"""
+    read_fai(filepath) -> Dict{String,Int}
+
+Given a samtools FASTA `.fai` index path, parse each sequence name and length.
+Returns a `Dict` mapping scaffold name to its length in bases.
+"""
+function read_fai(filepath::AbstractString)::Dict{String,Int}
+    lengths = Dict{String,Int}()
+    for line in eachline(filepath)
+        isempty(line) && continue
+        fields = split(line, '\t')
+        length(fields) >= 2 ||
+            throw(ArgumentError("\"$filepath\" has a malformed .fai line: \"$line\""))
+        lengths[String(fields[1])] = parse(Int, fields[2])
+    end
+    return lengths
+end
+
 #= Base.show overloads =#
 
 Base.show(io::IO, f::FeatureRecord) = print(
@@ -819,6 +837,7 @@ export FeatureRecord,
     parse_so_term,
     parse_strand,
     protein_gene_map,
+    read_fai,
     sanitize_id,
     strand_code
 
