@@ -3,6 +3,7 @@ Statistical modelling over `Reference` and `Data` objects.
 """
 module Modeling
 
+using DataFrames
 using GLM
 using HypothesisTests
 using MultipleTesting
@@ -10,6 +11,7 @@ using StatsBase
 
 using ..Reference
 using ..Data
+using ..Data.StartSites
 
 """Given predictors `x`, build the design matrix of an intercept-plus-slope model."""
 _design(x::AbstractVector{<:Real}) = hcat(ones(length(x)), Float64.(x))
@@ -65,6 +67,18 @@ function decision_boundary(model)
     return -intercept / slope
 end
 
-export binarize, logistic_fit, logistic_curve, decision_boundary
+include("modeling/start_site_levels.jl")
+
+export binarize,
+    logistic_fit,
+    logistic_curve,
+    decision_boundary,
+    GORILLA_H3K27ME3,
+    LevelRange,
+    SpreadModel,
+    family_average,
+    fold_width,
+    report_levels,
+    start_site_levels
 
 end
