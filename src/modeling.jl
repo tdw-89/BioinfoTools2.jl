@@ -68,6 +68,7 @@ function decision_boundary(model)
 end
 
 include("modeling/start_site_levels.jl")
+include("modeling/hide_and_predict.jl")
 
 export binarize,
     logistic_fit,
@@ -77,8 +78,11 @@ export binarize,
     LevelRange,
     SpreadModel,
     family_average,
+    fit_spread_model,
     fold_width,
+    hide_and_predict,
     report_levels,
-    start_site_levels
+    start_site_levels,
+    summarize_predictions
 
 end

@@ -1,6 +1,7 @@
 using BioinfoTools2.StartSites
 using BioinfoTools2.Modeling
 using DataFrames
+using Random
 using Test
 
 const _start_site_duckdb = StartSites.DuckDB
@@ -33,6 +34,49 @@ function _library(
         2 .* shared_positions,
         shared_reads,
     )
+end
+
+"""A Poisson count, by adding up waiting times."""
+function _poisson_draw(rng, average)
+    count, elapsed = -1, 0.0
+    while elapsed <= average
+        elapsed += randexp(rng)
+        count += 1
+    end
+    return count
+end
+
+"""
+ChIP and Input counts of `n_genes` genes in 24 blocks, with levels drawn from
+`model` and 12 and 16 reads per block at the average level. The second half of
+the genes has no unique sequence in some blocks around the start site.
+"""
+function _simulated_sample(rng, model, n_genes)
+    n_blocks = 24
+    positions = fill(Int32(2000), n_blocks, n_genes)
+    for gene = (n_genes÷2+1):n_genes
+        positions[(12-rand(rng, 0:3)):(13+rand(rng, 0:3)), gene] .= rand(rng, (0, 200))
+    end
+    chip, input = zero(positions), zero(positions)
+    carry = exp(-1 / model.reach_kb)
+    for gene = 1:n_genes
+        # A covariance that fades exponentially is a walk along the blocks.
+        near = randn(rng)
+        whole = sqrt(model.broad) * randn(rng)
+        for block = 1:n_blocks
+            block > 1 && (near = carry * near + sqrt(1 - carry^2) * randn(rng))
+            level = exp(
+                model.centre +
+                sqrt(model.near) * near +
+                whole +
+                sqrt(model.patch) * randn(rng),
+            )
+            share = positions[block, gene] / 2000
+            chip[block, gene] = _poisson_draw(rng, 12 * share * level)
+            input[block, gene] = _poisson_draw(rng, 16 * share)
+        end
+    end
+    return (_library(positions, chip), _library(positions, input))
 end
 
 @testset "Start sites" begin
@@ -183,7 +227,7 @@ end
         sort!(points)
         cumulative = cumsum(last.(points)) ./ sum(last, points)
         quantile_at(p) = first(points[searchsortedfirst(cumulative, p)])
-        range = Modeling._average_range([0.2, 0.5], covariance)
+        range = Modeling._log_range(Modeling._average_log_level([0.2, 0.5], covariance)...)
         @test range.level ≈ quantile_at(0.5) rtol = 0.01
         @test range.low ≈ quantile_at(0.025) rtol = 0.03
         @test range.high ≈ quantile_at(0.975) rtol = 0.03
@@ -206,6 +250,119 @@ end
             (range = family_average(chip, input, 1, 1); range.low <= 2 <= range.high)
         )
         @test 0.94 < holds < 0.965
+    end
+
+    @testset "hiding reads" begin
+        rng = Xoshiro(1)
+        reads = Modeling.BlockReads([1.0, 0.5, 1.0], [1000, 40, 7], [10, 20, 30])
+        kept = Modeling._through_gaps(rng, reads, [0.25, 0.0, 1.0])
+        @test kept.share == [0.25, 0.0, 1.0] &&
+              kept.chip[2:3] == [0, 7] &&
+              kept.input[2:3] == [0, 30]
+        @test 200 < kept.chip[1] < 300
+        only_middle = Modeling._only_blocks(reads, [false, true, false])
+        @test only_middle.share == [0, 0.5, 0] && only_middle.chip == [0, 40, 0]
+        # Every read at the start site is either seen or hidden, never both.
+        positions = Int32[2000 1000; 2000 1000; 2000 1000; 2000 1000]
+        library = _library(positions, Int32[90 0; 90 0; 110 0; 90 0])
+        cases = Modeling._start_site_cases(rng, [(library, library)], [1], [2], 20)
+        @test length(cases) == 20
+        @test all(case.hidden + sum(case.seen.chip[2:3]) == 200 for case in cases)
+        @test all(sum(case.hidden_expected) ≈ 95 for case in cases)
+        # A stretch's level leans to the blocks where more reads are expected.
+        separate = SpreadModel(;
+            near = 1e-6,
+            reach_kb = 1.0,
+            broad = 1e-6,
+            patch = 4.0,
+            centre = 0.0,
+        )
+        seen = Modeling.BlockReads([1.0, 1.0], [4000, 1000], [0, 0])
+        uneven = Modeling.HiddenReads(seen, [1000.0, 1000.0], 0, [90.0, 10.0])
+        prior = Modeling._prior_covariance(separate, [-0.5, 0.5])
+        @test exp(first(Modeling._predicted_level(uneven, separate, prior))) ≈ 3.7 rtol =
+            0.01
+        # A certain level gives plain Poisson counts; an uncertain one, wider ones.
+        certain = Modeling._count_probabilities(0:200, 10, log(2), 0.0)
+        uncertain = Modeling._count_probabilities(0:2000, 10, log(2), 0.25)
+        @test certain[21] ≈ exp(20 * log(20) - 20 - sum(log, 1:20))
+        @test [sum(certain), sum(uncertain)] ≈ [1, 1] atol = 1e-3
+        @test sum((0:2000) .* uncertain) ≈ 20 * exp(0.125) rtol = 0.01
+    end
+
+    @testset "fitting and testing a model" begin
+        # Levels that fade much faster than the gorilla defaults the search
+        # starts from. Their average is 1, as level 1 is defined.
+        truth = SpreadModel(;
+            near = 1.0,
+            reach_kb = 4.0,
+            broad = 0.1,
+            patch = 0.1,
+            centre = -0.6,
+        )
+        samples = [_simulated_sample(Xoshiro(seed), truth, 600) for seed = 1:2]
+        names = first(first(samples)).gene_ids
+        fitting, testing, gapped = names[1:150], names[151:300], names[301:600]
+        fit = fit_spread_model(Xoshiro(3), samples, fitting, gapped; repeats = 3)
+        centres_kb = Modeling._centres_kb(first(first(samples)))
+        cases = Modeling._start_site_cases(Xoshiro(4), samples, 151:300, 301:600, 3)
+        held_out(model) = Modeling._prediction_score(model, cases, centres_kb)
+        @test fit.n_cases > 300 && fit.score > fit.start_score
+        # At short distances only the ratio of `near` to `reach_kb` shows, so
+        # the two trade off; it is 0.25 here, and 0.05 where the search starts.
+        @test 0.12 < fit.model.near / fit.model.reach_kb < 0.5
+        @test fit.model.centre == -(fit.model.near + fit.model.broad + fit.model.patch) / 2
+        # On genes it never saw, the fit is about as good as the truth.
+        @test held_out(GORILLA_H3K27ME3) < held_out(fit.model) - 0.05
+        @test held_out(fit.model) ≈ held_out(truth) atol = 0.03
+
+        named = ["one" => samples[1], "two" => samples[2]]
+        # The start site is unique in these, so there is something to hide.
+        hide(model; seed = 5) = hide_and_predict(
+            Xoshiro(seed),
+            named,
+            fitting,
+            testing;
+            model,
+            hidden = ["1 kb" => -1:0, "2 kb" => -2:1],
+            controls = 1,
+        )
+        predictions = hide(truth)
+        summary = summarize_predictions(predictions)
+        @test summary.region == ["1 kb", "1 kb", "2 kb", "2 kb"]
+        @test summary.kind == repeat(["duplicate", "ordinary"], 2)
+        @test all(summary.n .> 250) && 0.93 < Modeling.mean(predictions.inside) < 0.975
+        @test all(0.85 .< summary.seen_over_predicted .< 1.18)
+        # Ordinary genes are seen through the duplicate's gaps: about as many of
+        # their reads get hidden, though they have unique sequence throughout.
+        region = ["5 kb" => -5:4]
+        gappy = hide_and_predict(
+            Xoshiro(6),
+            named,
+            gapped,
+            testing;
+            model = truth,
+            hidden = region,
+        )
+        expected(kind) = Modeling.mean(gappy.expected[gappy.kind .== kind])
+        @test expected("ordinary") ≈ expected("duplicate") rtol = 0.05
+        @test expected("duplicate") < 0.8 * 10 * 12
+        # A model that is too sure of itself is found out.
+        too_sure = SpreadModel(;
+            near = 0.05,
+            reach_kb = 50.0,
+            broad = 0.9,
+            patch = 0.01,
+            centre = -0.6,
+        )
+        @test all(summarize_predictions(hide(too_sure)).inside .< 0.8)
+        # Same seed, same answer, whatever the threads did.
+        @test hide(truth) == predictions
+        narrow =
+            summarize_predictions(predictions; max_fold = Modeling.median(predictions.fold))
+        @test sum(narrow.n) <= nrow(predictions) / 2 &&
+              all(narrow.fold .< maximum(summary.fold))
+        @test_throws ArgumentError fit_spread_model(Xoshiro(1), samples, ["absent"], gapped)
     end
 
     @testset "report_levels" begin

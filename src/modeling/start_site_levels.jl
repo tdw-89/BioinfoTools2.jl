@@ -111,17 +111,18 @@ function _log_levels(model::SpreadModel, prior::AbstractMatrix, reads, expected,
 end
 
 """
-Given the mean and covariance of some blocks' log levels, the range of their
-average level. An average of correlated log-normal values is treated as
-log-normal with the same mean and variance.
+Given the mean and covariance of some blocks' log levels, the log of their
+average level, weighted by `weights`, and its variance. An average of correlated
+log-normal values is treated as log-normal with the same mean and variance.
 """
-function _average_range(means::AbstractVector, covariance::AbstractMatrix)::LevelRange
-    block_means =
-        [exp(means[index] + covariance[index, index] / 2) for index in eachindex(means)]
-    average = mean(block_means)
-    second_moment = mean(block_means .* permutedims(block_means) .* exp.(covariance))
-    variance = log(second_moment / average^2)
-    return _log_range(log(average) - variance / 2, variance)
+function _average_log_level(means, covariance, weights = ones(length(means)))
+    block_means = [
+        weights[index] * exp(means[index] + covariance[index, index] / 2) for
+        index in eachindex(means)
+    ]
+    second_moment = sum(block_means .* permutedims(block_means) .* exp.(covariance))
+    variance = log(second_moment / sum(block_means)^2)
+    return log(sum(block_means) / sum(weights)) - variance / 2, variance
 end
 
 """
@@ -150,27 +151,56 @@ function _block_depth(counts::BlockCounts, ordinary::AbstractVector{<:Integer})
     return n_reads / (n_positions / 2counts.block_size)
 end
 
-"""
-Given one gene's unique reads, the range of its own level over the two blocks
-that meet at the start site, relative to Input over the same unique sequence.
-"""
-function _own_level(
-    chip::BlockCounts,
-    input::BlockCounts,
-    gene::Integer,
-    depths,
-    model,
-    prior,
+"""Given a sample's two libraries and `ordinary` columns, both depths."""
+_sample_depths(chip::BlockCounts, input::BlockCounts, ordinary) =
+    (chip = _block_depth(chip, ordinary), input = _block_depth(input, ordinary))
+
+"""Given gene IDs, the columns that hold them; throws when there are none."""
+function _gene_columns(counts::BlockCounts, gene_ids)
+    columns = findall(in(Set{String}(gene_ids)), counts.gene_ids)
+    isempty(columns) && throw(ArgumentError("none of the given genes is in the counts"))
+    return columns
+end
+
+"""One gene's visible share of every block, and its unique reads there."""
+struct BlockReads
+    share::Vector{Float64}
+    chip::Vector{Int}
+    input::Vector{Int}
+end
+
+"""Given a sample's two libraries and a gene's column, its [`BlockReads`](@ref)."""
+BlockReads(chip::BlockCounts, input::BlockCounts, gene::Integer) = BlockReads(
+    view(chip.unique_positions, :, gene) ./ 2chip.block_size,
+    view(chip.unique_reads, :, gene),
+    view(input.unique_reads, :, gene),
 )
-    share = view(chip.unique_positions, :, gene) ./ 2chip.block_size
+
+"""
+Given one gene's reads and the sample's depths, the ChIP reads expected in every
+block at level 1. Input over the same sequence corrects for copy number.
+"""
+function _expected_reads(reads::BlockReads, depths)
     input_ratio =
-        (sum(view(input.unique_reads, :, gene)) + INPUT_PRIOR_READS) /
-        (depths.input * sum(share) + INPUT_PRIOR_READS)
-    site = findall(in((-1, 0)), chip.blocks)
-    expected = share .* depths.chip .* input_ratio
-    return _average_range(
-        _log_levels(model, prior, view(chip.unique_reads, :, gene), expected, site)...,
-    )
+        (sum(reads.input) + INPUT_PRIOR_READS) /
+        (depths.input * sum(reads.share) + INPUT_PRIOR_READS)
+    return reads.share .* depths.chip .* input_ratio
+end
+
+"""Rows of the two blocks that meet at the start site."""
+_site_rows(blocks) = findall(in((-1, 0)), blocks)
+
+"""Centres of `counts.blocks` in kb from the start site."""
+_centres_kb(counts::BlockCounts) = (counts.blocks .+ 0.5) .* counts.block_size ./ 1000
+
+"""
+Given one gene's reads, the range of its own level over the blocks in rows
+`site`, relative to Input over the same unique sequence.
+"""
+function _own_level(reads::BlockReads, depths, model, prior, site)
+    expected = _expected_reads(reads, depths)
+    levels = _log_levels(model, prior, reads.chip, expected, site)
+    return _log_range(_average_log_level(levels...)...)
 end
 
 """
@@ -195,17 +225,16 @@ function start_site_levels(
     min_shared_positions::Integer = 600,
 )
     check_comparable(chip, input)
-    ordinary = findall(in(Set{String}(ordinary_genes)), chip.gene_ids)
-    isempty(ordinary) && throw(ArgumentError("no ordinary gene is in the counts"))
-    depths = (chip = _block_depth(chip, ordinary), input = _block_depth(input, ordinary))
-    centres_kb = (chip.blocks .+ 0.5) .* chip.block_size ./ 1000
+    depths = _sample_depths(chip, input, _gene_columns(chip, ordinary_genes))
+    centres_kb = _centres_kb(chip)
     prior = _prior_covariance(model, centres_kb)
     rows = findall(in(shared_blocks), chip.blocks)
     shared(matrix, gene) = sum(Int, @view matrix[rows, gene])
 
     own = Vector{LevelRange}(undef, length(chip))
     Threads.@threads for gene in eachindex(own)
-        own[gene] = _own_level(chip, input, gene, depths, model, prior)
+        reads = BlockReads(chip, input, gene)
+        own[gene] = _own_level(reads, depths, model, prior, _site_rows(chip.blocks))
     end
     n_shared = [shared(chip.shared_positions, gene) for gene in eachindex(own)]
     family = map(eachindex(own)) do gene

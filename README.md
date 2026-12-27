@@ -45,7 +45,7 @@ julia --project=. -t auto -e 'using Pkg; Pkg.test()'
 | `Homologs.Paralogs` | `ParalogGroup` — paralog pair relations as sparse matrices — plus divergence-table loading, reciprocal-best-hit detection, duplication-node annotation from OrthoFinder output, and ranking genes by duplication age. |
 | `Homologs.Orthologs` | `Clade`: several `Species`, their species tree, and every OrthoFinder gene tree in one compact preorder forest, for ortholog lookups, pairwise ortholog tables, common ancestors (duplication vs speciation, and where in the species tree) and gene-tree walks; `DivergenceTree` roots codeml's per-branch dS/dN trees on those gene trees, `nearest_orthologs` finds each gene's closest ortholog in one species, and `project_pairs` maps gene pairs (e.g. ohnologs) onto another species. |
 | `Exploration` | Coverage, density estimates, quantile binning, metagene profiles, per-gene profile matrices and TSS-window summaries over the above. |
-| `Modeling` | Statistical models: logistic regression as a binary classifier, and ChIP levels with a 95% range at the start sites of recently duplicated genes. |
+| `Modeling` | Statistical models: logistic regression as a binary classifier, and ChIP levels with a 95% range at the start sites of recently duplicated genes, with a fit and a hide-and-predict test for new data. |
 | `Plotting` | Metagene line profiles and heatmaps, rank heatmaps, per-quantile violin and box plots, rank-trend plots, fitted probability curves, and gene-family phylograms with dS as distance and per-gene heatmap tracks (CairoMakie; an interactive explorer with `using GLMakie`). |
 
 ## Reference documents

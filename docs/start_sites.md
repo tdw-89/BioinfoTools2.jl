@@ -54,10 +54,46 @@ Genes of one family share reads, so their family averages are not independent. C
 
 ## Before using it on other data
 
-`GORILLA_H3K27ME3` was fitted to one mark, in one species, with 1 kb blocks. Another mark needs its own values. The
-fit, and the tests that hide unique reads and predict them, are still in
-[UniMapSandbox.jl](https://github.com/tdw-89/UniMapSandbox.jl) (`scripts/12_start_sites.jl`, `fit` and `hidden`), with the
-results in section 14 of its write-up.
+`GORILLA_H3K27ME3` was fitted to one mark in one species. For anything else, fit a model first, then check it on genes
+the fit never saw. Split the ordinary genes in two for that:
+
+```julia
+using Random
+samples = ["a" => (chip_a, input_a), "b" => (chip_b, input_b)]
+fit = fit_spread_model(Xoshiro(1), last.(samples), ordinary_fit, duplicates)
+tests = hide_and_predict(Xoshiro(2), samples, duplicates, ordinary_test; model = fit.model)
+summarize_predictions(tests)
+```
+
+**The fit** hides start-site reads of ordinary genes, by looking at them through the gaps of random duplicates, and searches
+for the model that best predicts them. `centre` is not searched for: level 1 is the average over ordinary genes, so it
+must be minus half the sum of the variances. `near` and `reach_kb` partly trade off, so don't read much into either alone.
+
+**The test** hides the unique reads within 2 and 5 kb of each duplicate's start site and predicts them from the rest. It does
+the same for ordinary genes seen through the same gaps. What to look for in the summary:
+
+| column | good | if not |
+|---|---|---|
+| `inside` | about 0.95 or a little more, in every row | well below: the ranges are too narrow, so don't trust them |
+| `duplicate` against `ordinary` | alike | duplicates worse: the model doesn't suit them, however well it was fitted |
+| `seen_over_predicted` | about 1 | further off: predictions lean high (below 1) or low (above 1) |
+| `n` | a hundred or more | few: too little unique sequence, or too few reads, to tell |
+
+It can only test start sites that have some unique sequence. A test for fully hidden ones, against the shared reads, is in
+[UniMapSandbox.jl](https://github.com/tdw-89/UniMapSandbox.jl) (`scripts/12_start_sites.jl shared`).
+
+**On the gorilla data**, with 233 ordinary genes in each half:
+
+| hidden | genes | n | inside | typical error | seen / predicted | median range |
+|---|---|---|---|---|---|---|
+| 2 kb | duplicate | 165 | 97.6% | 1.31x | 0.90 | 5.1x |
+| 2 kb | ordinary | 487 | 97.9% | 1.32x | 0.93 | 5.3x |
+| 5 kb | duplicate | 263 | 98.5% | 1.35x | 0.94 | 6.7x |
+| 5 kb | ordinary | 778 | 97.3% | 1.37x | 1.01 | 6.7x |
+
+`GORILLA_H3K27ME3` came from an earlier, coarser search. Refitting on either half gives a reach of 26-31 kb and a `centre` near
+-0.67, but predicts unseen genes hardly better (by 0.005 in mean log probability). It changes nine in ten own levels by less
+than 1.04x, so the constant was kept.
 
 ## Accuracy of the ranges
 
