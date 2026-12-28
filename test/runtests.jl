@@ -13,5 +13,4 @@ using Test
     include("TESTS_exploration.jl")
     include("TESTS_plotting.jl")
     include("TESTS_modeling.jl")
-    include("TESTS_start_sites.jl")
 end

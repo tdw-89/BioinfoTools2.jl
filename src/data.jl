@@ -23,11 +23,6 @@ using .Methylation
 include("data/mappability.jl")
 using .Mappability
 
-# UniMap's read counts around start sites. Self-contained as well: gene IDs and
-# matrices, no `Genome`.
-include("data/start_sites.jl")
-using .StartSites
-
 # Field layout of the 64-bit BED metadata code (see `pack_bed_code`).
 const BED_STRAND_SHIFT = 32
 const BED_STRAND_WIDTH = 8
@@ -592,7 +587,6 @@ end
 export BedData,
     Mappability,
     Methylation,
-    StartSites,
     TabularData,
     intersect,
     leftjoin,
