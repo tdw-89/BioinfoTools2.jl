@@ -69,3 +69,33 @@ count:
   pair with no %ID column at all is taken on trust.
 
 Repeated or reciprocal entries for one cell collapse to a single value.
+
+## Same-locus pairs
+
+An annotation can enter one gene twice, most often as itself and as part of a
+readthrough gene (`ABCF2` and `ABCF2-H2BK1`). The two align as near-identical
+paralogs, but nothing was duplicated: their dS compares a sequence with itself, so
+they pass for the youngest duplicates. `drop_same_locus` removes such pairs. Call it
+before `add_duplications_of` and any ranking:
+
+```julia
+drop_same_locus(pg, gene_coding_ranges(gff); readthrough = readthrough_genes(gff))
+```
+
+Two rules decide:
+
+- **Readthrough genes are removed entirely**, with every pair they are in. Their
+  sequence is already in the genes they join, so against any real paralog they
+  would count those genes a second time.
+- **Other pairs go when they share at least 0.8 of the shorter gene's coding bases**:
+  the same positions on the same strand, over all isoforms. In five primates and two
+  fish, pairs share at most 62%, or at least 93%.
+
+What is deliberately kept:
+
+- **Overlapping genes that share no coding base**, such as the tandem duplicates
+  `RLN1`/`RLN2`, or a gene inside another's intron.
+- **Clusters sharing their last exons**: `UGT1A` (46%), zebrafish `ugt2a` (55%) and
+  clustered protocadherins (about 15%). Each gene has its own promoter and a first
+  exon that is a real tandem duplicate. **Their dS is too low**, since the shared
+  exons add no differences, so trust their order within a species branch less.

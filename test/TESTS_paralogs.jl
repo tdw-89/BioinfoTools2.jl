@@ -648,6 +648,137 @@ end
 end
 
 # ============================================================================
+# Tests for drop_same_locus (two annotations of one locus)
+# ============================================================================
+@testset "drop_same_locus" begin
+    PG = BioinfoTools2.Homologs.Paralogs.ParalogGroup
+    row(type, start_pos, stop_pos, strand, attributes) = join(
+        ("chr1", "test", type, start_pos, stop_pos, ".", strand, ".", attributes),
+        '\t',
+    )
+    # Each gene: its span, then CDS segments per transcript.
+    function gene_rows(id, strand, span, transcripts; description = "some gene")
+        attributes = "ID=gene:$id;description=$description"
+        rows = [row("gene", span..., strand, attributes)]
+        for (number, segments) in enumerate(transcripts)
+            push!(rows, row("mRNA", span..., strand, "ID=rna-$id.$number;Parent=gene:$id"))
+            for (start_pos, stop_pos) in segments
+                attributes = "ID=cds-$id.$number;Parent=rna-$id.$number"
+                push!(rows, row("CDS", start_pos, stop_pos, strand, attributes))
+            end
+        end
+        return rows
+    end
+    gff = tempname() * ".gff3"
+    write(
+        gff,
+        join(
+            vcat(
+                "##gff-version 3",
+                # `read` runs through `inner` and on; its isoforms overlap each other.
+                gene_rows(
+                    "read",
+                    "+",
+                    (100, 900),
+                    [[(101, 200), (301, 400)], [(151, 220)]];
+                    description = "inner-tandem readthrough",
+                ),
+                gene_rows("inner", "+", (100, 450), [[(101, 200), (301, 400)]]),
+                # In `read`'s span, but no shared coding base; then the same bases, other strand.
+                gene_rows("tandem", "+", (500, 700), [[(501, 600)]]),
+                gene_rows("anti", "-", (100, 450), [[(101, 200), (301, 400)]]),
+                # 5 of its 100 coding bases are `tandem`'s.
+                gene_rows("edge", "+", (590, 800), [[(596, 695)]]),
+                # Own first exons, one shared last exon: half of each gene's coding bases.
+                gene_rows("first1", "+", (1000, 2100), [[(1001, 1100), (2001, 2100)]]),
+                gene_rows("first2", "+", (1500, 2100), [[(1501, 1600), (2001, 2100)]]),
+            ),
+            '\n',
+        ) * "\n",
+    )
+    genome = Species("test").genome
+    add_features!(gff, genome; feature_types = :gene)
+    coding = BioinfoTools2.Reference.gene_coding_ranges(gff)
+
+    @testset "gene_coding_ranges merges isoforms" begin
+        @test Set(keys(coding)) ==
+              Set(["read", "inner", "tandem", "anti", "edge", "first1", "first2"])
+        @test only(values(coding["read"])) == [101:220, 301:400]
+        raw = BioinfoTools2.Reference.gene_coding_ranges(gff; sanitize_ids = false)
+        @test raw["gene:read"] == coding["read"]
+    end
+
+    @testset "readthrough_genes reads the description" begin
+        @test BioinfoTools2.Reference.readthrough_genes(gff) == Set(["read"])
+        @test BioinfoTools2.Reference.readthrough_genes(gff; sanitize_ids = false) ==
+              Set(["gene:read"])
+    end
+
+    @testset "shared_coding_fraction is of the shorter gene, on one strand" begin
+        fraction(left, right) = shared_coding_fraction(coding[left], coding[right])
+        @test fraction("read", "inner") == fraction("inner", "read") == 1.0
+        @test fraction("read", "tandem") == fraction("inner", "anti") == 0.0
+        @test fraction("tandem", "edge") ≈ 0.05
+        @test fraction("first1", "first2") == 0.5
+        empty_ranges = empty(coding["read"])
+        @test shared_coding_fraction(empty_ranges, coding["read"]) == 0.0
+    end
+
+    pairs = DataFrame(
+        query = ["read", "read", "inner", "tandem", "first1"],
+        subject = ["inner", "tandem", "anti", "edge", "first2"],
+        dS = [0.0, 0.0, 0.2, 0.3, 0.1],
+    )
+    pg = PG(genome, pairs)
+    partners(group) =
+        Set(Set((row.query, row.subject)) for row in eachrow(pair_table(group)))
+
+    @testset "drops the gene entered twice, keeps the shared last exon" begin
+        result =
+            @test_logs (:info, r"dropped 1 pair .* 0 genes") drop_same_locus(pg, coding)
+        @test partners(result) == Set(
+            Set.([
+                ("read", "tandem"),
+                ("inner", "anti"),
+                ("tandem", "edge"),
+                ("first1", "first2"),
+            ]),
+        )
+        # The explicit dS of 0 on a kept pair survives the masking.
+        table = pair_table(result)
+        @test sort(table.dS) == [0.0, 0.1, 0.2, 0.3]
+        # The input is untouched, and a second pass has nothing left to drop.
+        @test nrow(pair_table(pg)) == 5
+        @test drop_same_locus(result, coding) === result
+    end
+
+    @testset "readthrough genes go with every pair they are in" begin
+        # `read` shares no coding base with `tandem`, which keeps its other partner.
+        result = @test_logs (:info, r"dropped 2 pairs .* 1 gene ") drop_same_locus(
+            pg,
+            coding;
+            readthrough = Set(["read"]),
+        )
+        @test partners(result) ==
+              Set(Set.([("inner", "anti"), ("tandem", "edge"), ("first1", "first2")]))
+        @test !haskey(result.id_to_index, "read")
+    end
+
+    @testset "cutoffs and genes with no coding ranges" begin
+        strict = @test_logs (:info, r"dropped 3 pairs .* 3 genes") drop_same_locus(
+            pg,
+            coding;
+            min_shared = 0.05,
+        )
+        @test !haskey(strict.id_to_index, "edge")
+        @test drop_same_locus(pg, filter(entry -> first(entry) != "inner", coding)) === pg
+        @test_throws ArgumentError drop_same_locus(pg, coding; min_shared = 0)
+        only_locus = PG(genome, pairs[1:1, :])
+        @test_throws ArgumentError drop_same_locus(only_locus, coding)
+    end
+end
+
+# ============================================================================
 # Tests for add_duplications_of (OrthoFinder Duplications.tsv ingestion)
 # ============================================================================
 @testset "add_duplications_of" begin

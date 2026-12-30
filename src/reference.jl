@@ -695,16 +695,21 @@ add_features!(gff_path::String, species::Species; options...) =
     add_features!(gff_path, species.genome; options...)
 
 """
-Given a GFF3 file, read the links [`protein_gene_map`](@ref) climbs. Returns
-`(genes, parents, cds_parents)`: the gene IDs, every other feature's `ID =>
-Parent` (exons, which parent nothing, aside) and each CDS's `protein_id => Parent`.
+Given a GFF3 file, read the links from CDSs up to genes, calling
+`on_cds(record, parent)` for each CDS with a `Parent` and `on_gene(record, id)` for
+each gene. Returns `(genes, parents)`: the gene IDs, and every other feature's
+`ID => Parent` (exons, which parent nothing, aside), for [`_climb_to_gene`](@ref).
 """
-function _protein_links(gff_path::String, sanitize_ids::Bool)
+function _gene_links(
+    on_cds::F,
+    gff_path::String,
+    sanitize_ids::Bool;
+    on_gene::G = Returns(nothing),
+) where {F,G}
     gene_code, cds_code, exon_code = (SO_TERMS[term][1] for term in (:gene, :CDS, :exon))
     types = FeatureTypeCache()
     clean(id) = sanitize_ids ? sanitize_id(id) : id
-    genes, parents, cds_parents =
-        Set{String}(), Dict{String,String}(), Dict{String,String}()
+    genes, parents = Set{String}(), Dict{String,String}()
 
     open(gff_path) do handle
         reader = _gff_reader(handle, gff_path)
@@ -717,14 +722,15 @@ function _protein_links(gff_path::String, sanitize_ids::Bool)
                 code == exon_code && continue
                 id = attribute_or_na(record, "ID")
                 if code == gene_code
-                    id == "NA" || push!(genes, clean(id))
+                    id == "NA" && continue
+                    push!(genes, clean(id))
+                    on_gene(record, clean(id))
                     continue
                 end
                 parent = attribute_or_na(record, "Parent")
                 parent == "NA" && continue
                 if code == cds_code
-                    protein = attribute_or_na(record, "protein_id")
-                    protein == "NA" || (cds_parents[protein] = clean(parent))
+                    on_cds(record, clean(parent))
                 elseif id != "NA"
                     parents[clean(id)] = clean(parent)
                 end
@@ -733,8 +739,11 @@ function _protein_links(gff_path::String, sanitize_ids::Bool)
             close(reader)
         end
     end
-    return (; genes, parents, cds_parents)
+    return (; genes, parents)
 end
+
+"""One gene's coding bases, as `(scaffold, strand code) => ranges`; see [`gene_coding_ranges`](@ref)."""
+const CodingRanges = Dict{Tuple{String,UInt8},Vector{UnitRange{Int}}}
 
 """
 Given a feature ID, follow `parents` up to a gene. Returns that gene's ID, or
@@ -760,13 +769,93 @@ they match a genome loaded with the same `sanitize_ids`. Exact where
 `"gene-" * symbol` is not (`gene-TRNAK-UUU-2`); a chain reaching no gene is left out.
 """
 function protein_gene_map(gff_path::String; sanitize_ids::Bool = true)
-    links = _protein_links(gff_path, sanitize_ids)
+    cds_parents = Dict{String,String}()
+    links = _gene_links(gff_path, sanitize_ids) do record, parent
+        protein = attribute_or_na(record, "protein_id")
+        protein == "NA" || (cds_parents[protein] = parent)
+    end
     proteins = Dict{String,String}()
-    for (protein, parent) in links.cds_parents
+    for (protein, parent) in cds_parents
         gene = _climb_to_gene(parent, links.parents, links.genes)
         isnothing(gene) || (proteins[protein] = gene)
     end
     return proteins
+end
+
+"""
+Given closed `ranges`, sort them in place and merge those that overlap or touch.
+Returns the merged ranges in order.
+"""
+function _merge_ranges!(ranges::Vector{UnitRange{Int}})
+    merged = UnitRange{Int}[]
+    for range in sort!(ranges; by = first)
+        if !isempty(merged) && first(range) <= last(merged[end]) + 1
+            merged[end] = first(merged[end]):max(last(merged[end]), last(range))
+        else
+            push!(merged, range)
+        end
+    end
+    return merged
+end
+
+"""
+    gene_coding_ranges(gff_path; sanitize_ids = true)
+
+Given a GFF3 file (optionally gzipped), collect the bases each gene's CDSs cover
+in any isoform, finding genes as [`protein_gene_map`](@ref) does. Returns a
+`gene ID => ranges` `Dict`, `ranges` mapping each `(scaffold, strand code)` to
+sorted, disjoint 1-based ranges. A gene without a CDS is left out.
+"""
+function gene_coding_ranges(gff_path::String; sanitize_ids::Bool = true)
+    scaffolds = ColumnCache()
+    segments = Dict{String,Vector{Tuple{String,UInt8,UnitRange{Int}}}}()
+    links = _gene_links(gff_path, sanitize_ids) do record, parent
+        scaffold = _column!(GFF3.seqname, scaffolds, record, record.seqid)
+        segment = (
+            scaffold,
+            strand_code(GFF3.strand(record)),
+            Int(GFF3.seqstart(record)):Int(GFF3.seqend(record)),
+        )
+        push!(get!(Vector{eltype(valtype(segments))}, segments, parent), segment)
+    end
+
+    coding = Dict{String,CodingRanges}()
+    for (parent, parent_segments) in segments
+        gene = _climb_to_gene(parent, links.parents, links.genes)
+        isnothing(gene) && continue
+        ranges = get!(CodingRanges, coding, gene)
+        for (scaffold, strand, range) in parent_segments
+            push!(get!(Vector{UnitRange{Int}}, ranges, (scaffold, strand)), range)
+        end
+    end
+    for ranges in values(coding), place in keys(ranges)
+        ranges[place] = _merge_ranges!(ranges[place])
+    end
+    return coding
+end
+
+"""
+    readthrough_genes(gff_path; sanitize_ids = true) -> Set{String}
+
+Given an NCBI GFF3 file (optionally gzipped), find the genes whose `description`
+calls them a readthrough or combined locus: transcripts running through one gene
+into the next, entered as a gene of their own. Returns their IDs.
+
+**NOTE:** an annotation without such descriptions gives an empty set.
+"""
+function readthrough_genes(gff_path::String; sanitize_ids::Bool = true)
+    readthrough = Set{String}()
+    _gene_links(
+        Returns(nothing),
+        gff_path,
+        sanitize_ids;
+        on_gene = (record, id) -> begin
+            description = attribute_or_na(record, "description")
+            occursin(r"read-?through|combined locus"i, description) &&
+                push!(readthrough, id)
+        end,
+    )
+    return readthrough
 end
 
 """
@@ -828,6 +917,7 @@ export FeatureRecord,
     convert_so_term,
     feature_id,
     feature_record,
+    gene_coding_ranges,
     get_feature,
     get_metadata,
     get_metadata_id,
@@ -840,6 +930,7 @@ export FeatureRecord,
     parse_strand,
     protein_gene_map,
     read_fai,
+    readthrough_genes,
     sanitize_id,
     strand_code
 

@@ -923,6 +923,86 @@ function _annotation_entries(annotations::Dict{Tuple{Int,Int},Tuple{String,Int}}
 end
 
 """
+Given two sorted lists of disjoint ranges, count the positions in both.
+"""
+function _shared_length(left::Vector{UnitRange{Int}}, right::Vector{UnitRange{Int}})
+    total, left_index, right_index = 0, 1, 1
+    while left_index <= length(left) && right_index <= length(right)
+        total += length(intersect(left[left_index], right[right_index]))
+        if last(left[left_index]) < last(right[right_index])
+            left_index += 1
+        else
+            right_index += 1
+        end
+    end
+    return total
+end
+
+"""
+    shared_coding_fraction(left, right) -> Float64
+
+Given two genes' coding ranges (see `Reference.gene_coding_ranges`), count the
+bases both use on the same strand. Returns their share of the shorter gene's
+coding bases, 0 when either has none.
+"""
+function shared_coding_fraction(left::Reference.CodingRanges, right::Reference.CodingRanges)
+    coding_length(ranges) = sum(range -> sum(length, range), values(ranges); init = 0)
+    shorter = min(coding_length(left), coding_length(right))
+    shorter == 0 && return 0.0
+    shared = sum(
+        _shared_length(ranges, right[place]) for
+        (place, ranges) in left if haskey(right, place);
+        init = 0,
+    )
+    return shared / shorter
+end
+
+"""
+    drop_same_locus(pg, coding; readthrough = Set{String}(), min_shared = 0.8)
+
+Given each gene's `coding` ranges (`Reference.gene_coding_ranges`), drop the pairs
+that enter one gene twice: every pair of a gene in `readthrough`
+(`Reference.readthrough_genes`), and those whose [`shared_coding_fraction`](@ref)
+reaches `min_shared`. Returns a **new** `ParalogGroup` without them or any gene
+left with no partner. See `docs/paralog_group.md`.
+"""
+function drop_same_locus(
+    pg::ParalogGroup,
+    coding::AbstractDict{String,Reference.CodingRanges};
+    readthrough::AbstractSet{<:AbstractString} = Set{String}(),
+    min_shared::Real = 0.8,
+)
+    0 < min_shared <= 1 || throw(ArgumentError("`min_shared` must be in (0, 1]"))
+    index_to_id = _index_to_id(pg)
+    n_genes = _n_genes(pg)
+    rows, cols, _ = findnz(pg.topology)
+    pairs = [(Int(row), Int(col)) for (row, col) in zip(rows, cols) if row < col]
+    kept = filter(pairs) do (left, right)
+        left_id, right_id = index_to_id[left], index_to_id[right]
+        (left_id in readthrough || right_id in readthrough) && return false
+        haskey(coding, left_id) && haskey(coding, right_id) || return true
+        return shared_coding_fraction(coding[left_id], coding[right_id]) < min_shared
+    end
+    length(kept) == length(pairs) && return pg
+    isempty(kept) && throw(ArgumentError("every pair of `pg` shares one locus"))
+
+    kept_cells = Set(kept)
+    kept_genes = sort!(unique(Iterators.flatten(kept)))
+    n_pairs, n_orphans = length(pairs) - length(kept), n_genes - length(kept_genes)
+    @info "drop_same_locus: dropped $(_plural(n_pairs, "pair")) entering a gene twice, leaving $(_plural(n_orphans, "gene")) without a partner"
+    masked = _rebuild(
+        pg,
+        field -> _mask_relation(
+            getfield(pg, field),
+            (row, col) -> minmax(Int(row), Int(col)) in kept_cells,
+            n_genes,
+        );
+        topology = _topology(first.(kept), last.(kept), n_genes),
+    )
+    return masked[kept_genes]
+end
+
+"""
 Given what [`add_duplications_of`](@ref) dropped, report it. Returns `nothing`,
 warning once for the pairs left unannotated and once for the pairs reported at
 more than one node.
@@ -1678,6 +1758,7 @@ export ParalogGroup,
     rank_by_age,
     dN_graph,
     dS_graph,
+    drop_same_locus,
     edge_identity,
     id_query_subject_graph,
     id_subject_query_graph,
@@ -1686,6 +1767,7 @@ export ParalogGroup,
     pair_table,
     rbh,
     rbh_ds,
+    shared_coding_fraction,
     species_tree_path,
     topology_graph
 
